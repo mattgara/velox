@@ -44,6 +44,8 @@ receiverStateNames() {
           {UcxExchangeSource::ReceiverState::WaitingForMetadata,
            "WaitingForMetadata"},
           {UcxExchangeSource::ReceiverState::WaitingForData, "WaitingForData"},
+          {UcxExchangeSource::ReceiverState::WaitingForShapedData,
+           "WaitingForShapedData"},
           {UcxExchangeSource::ReceiverState::WaitingForIntraNodeData,
            "WaitingForIntraNodeData"},
           {UcxExchangeSource::ReceiverState::Done, "Done"},
@@ -178,6 +180,9 @@ void UcxExchangeSource::process() {
       break;
     case ReceiverState::WaitingForData:
       // Waiting for data is handled by an upcall from UCXX. Nothing to do.
+      break;
+    case ReceiverState::WaitingForShapedData:
+      // Benchmark only: the link model publishes the data from its timer.
       break;
     case ReceiverState::WaitingForIntraNodeData:
       // Poll for intra-node transfer data
@@ -549,6 +554,10 @@ void UcxExchangeSource::onMetadata(
       VLOG(1) << toString() << " onMetadata Invalid previous state ";
       return;
     }
+    if (communicator_->transferShapingEnabled()) {
+      ptr->shapedCompletion = communicator_->reserveShapedReceive(
+          static_cast<std::size_t>(ptr->metadata.dataSizeBytes));
+    }
     // Use weak_ptr to prevent use-after-free if close() is called during
     // callback
     std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
@@ -573,6 +582,33 @@ void UcxExchangeSource::onMetadata(
 }
 
 void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
+  // Benchmark only: publish the data when the modeled link would have
+  // delivered it.
+  auto data = std::static_pointer_cast<DataAndMetadata>(arg);
+  if (closed_.load(std::memory_order_acquire) || status != UCS_OK ||
+      getState() != ReceiverState::WaitingForData ||
+      !data->shapedCompletion.has_value()) {
+    onDataReady(status, std::move(arg), ReceiverState::WaitingForData);
+    return;
+  }
+  if (!setStateIf(
+          ReceiverState::WaitingForData, ReceiverState::WaitingForShapedData)) {
+    return;
+  }
+  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
+  communicator_->scheduleShapedReceiveCompletion(
+      *data->shapedCompletion, [weak, status, arg = std::move(arg)]() mutable {
+        if (auto self = weak.lock()) {
+          self->onDataReady(
+              status, std::move(arg), ReceiverState::WaitingForShapedData);
+        }
+      });
+}
+
+void UcxExchangeSource::onDataReady(
+    ucs_status_t status,
+    std::shared_ptr<void> arg,
+    ReceiverState expectedState) {
   // Check if close() was called - avoid processing if we're shutting down
   if (closed_.load(std::memory_order_acquire)) {
     VLOG(3) << toString() << " onData called after close, ignoring";
@@ -580,7 +616,7 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
     return;
   }
   // Guard against replayed callbacks from UCP wireup replay.
-  if (getState() != ReceiverState::WaitingForData) {
+  if (getState() != expectedState) {
     VLOG(2) << toString() << " onData called in state " << toName(getState())
             << ", ignoring (possible UCXX replay)";
     return;
@@ -619,7 +655,7 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
         ptr->metadata.numRows);
 
     enqueue(std::move(data));
-    setStateIf(ReceiverState::WaitingForData, ReceiverState::ReadyToReceive);
+    setStateIf(expectedState, ReceiverState::ReadyToReceive);
   }
   communicator_->addToWorkQueue(getSelfPtr());
 }

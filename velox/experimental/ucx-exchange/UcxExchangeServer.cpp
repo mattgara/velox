@@ -15,6 +15,7 @@
  */
 #include "velox/experimental/ucx-exchange/UcxExchangeServer.h"
 #include <glog/logging.h>
+#include <optional>
 #include "cuda_runtime.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
@@ -65,6 +66,8 @@ struct MetaSendContext {
 
 struct DataSendContext {
   std::shared_ptr<cudf::packed_columns> data;
+  // Benchmark only: modeled completion time of this send.
+  std::optional<UcxTransferShaper::TimePoint> shapedCompletion;
 };
 
 void UcxExchangeServer::setState(ServerState newState) {
@@ -421,6 +424,10 @@ void UcxExchangeServer::sendData() {
       // stays alive for UCP wireup replay.
       auto dataCtx = std::make_shared<DataSendContext>();
       dataCtx->data = dataPtr_;
+      if (communicator_->transferShapingEnabled()) {
+        dataCtx->shapedCompletion =
+            communicator_->reserveShapedSend(dataCtx->data->gpu_data->size());
+      }
 
       dataRequest_ =
           endpointRef_->endpoint_
@@ -430,18 +437,30 @@ void UcxExchangeServer::sendData() {
                   ucxx::Tag{dataTag})
               .callbackFunction(
                   [weakData](ucs_status_t status, std::shared_ptr<void> arg) {
-                    // Release the GPU data buffer from the context. The DMA has
-                    // completed by the time this callback fires, so the buffer
-                    // is safe to free. The context shell stays alive with the
-                    // Request.
+                    auto finish = [weakData, status, arg]() mutable {
+                      // Release the GPU data buffer from the context. The DMA
+                      // has completed by the time this runs, so the buffer is
+                      // safe to free. The context shell stays alive with the
+                      // Request.
+                      auto ctx = std::static_pointer_cast<DataSendContext>(arg);
+                      auto dataHolder = std::move(ctx->data);
+                      if (auto self = weakData.lock()) {
+                        self->sendComplete(status, arg);
+                      }
+                      // dataHolder is destroyed here, releasing the GPU buffer
+                      // if sendComplete() already reset the server's dataPtr_.
+                    };
+                    // Benchmark only: hold the buffer and the completion until
+                    // the modeled link would have finished the transfer.
                     auto ctx = std::static_pointer_cast<DataSendContext>(arg);
-                    auto dataHolder = std::move(ctx->data);
-
-                    if (auto self = weakData.lock()) {
-                      self->sendComplete(status, arg);
+                    if (ctx->shapedCompletion) {
+                      if (auto self = weakData.lock()) {
+                        self->communicator_->scheduleShapedSendCompletion(
+                            *ctx->shapedCompletion, std::move(finish));
+                        return;
+                      }
                     }
-                    // dataHolder is destroyed here, releasing the GPU buffer if
-                    // sendComplete() already reset the server's dataPtr_.
+                    finish();
                   })
               .callbackData(dataCtx)
               .build();

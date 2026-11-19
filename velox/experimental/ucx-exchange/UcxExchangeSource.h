@@ -25,12 +25,14 @@
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
+#include "velox/experimental/ucx-exchange/UcxTransferShaper.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <ucxx/api.h>
 #include <ucxx/utils/ucx.h>
 #include <cuda/stream>
+#include <optional>
 
 #include <rmm/cuda_stream_pool.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
@@ -71,6 +73,7 @@ class UcxExchangeSource
     ReadyToReceive,
     WaitingForMetadata,
     WaitingForData,
+    WaitingForShapedData,
     WaitingForIntraNodeData,
     Done,
   };
@@ -147,6 +150,8 @@ class UcxExchangeSource
     std::unique_ptr<rmm::device_buffer> dataBuf;
     cuda::stream_ref stream{
         cudaStream_t{cudaStreamDefault}}; // The stream used to allocate dataBuf
+    // Benchmark only: modeled completion time of this receive.
+    std::optional<UcxTransferShaper::TimePoint> shapedCompletion;
   };
 
   /// @brief The constructor is private in order to ensure that exchange sources
@@ -199,6 +204,12 @@ class UcxExchangeSource
   /// @param status indication by transport layer of transfer status
   /// @param arg
   void onData(ucs_status_t status, std::shared_ptr<void> arg);
+
+  /// Processes a data completion after native or shaped (benchmark) delivery.
+  void onDataReady(
+      ucs_status_t status,
+      std::shared_ptr<void> arg,
+      ReceiverState expectedState);
 
   /// @brief Initiates receiving the HandshakeResponse from server.
   void receiveHandshakeResponse();

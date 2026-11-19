@@ -24,6 +24,7 @@
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
+#include "velox/experimental/ucx-exchange/UcxTransferShaper.h"
 #include "velox/experimental/ucx-exchange/WorkQueue.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -142,6 +143,28 @@ class Communicator {
     return workerId_;
   }
 
+  /// Benchmark only: true when VELOX_UCX_SIMULATED_CUDA_IPC_GBYTES_PER_SECOND
+  /// sets a per-worker link rate for cross-worker payloads.
+  [[nodiscard]] bool transferShapingEnabled() const {
+    return simulatedGBytesPerSecond_ > 0.0;
+  }
+
+  /// Reserves outbound link time for 'bytes' in the benchmark link model.
+  UcxTransferShaper::TimePoint reserveShapedSend(std::size_t bytes);
+
+  /// Runs 'callback' at 'deadline' without blocking UCX progress.
+  void scheduleShapedSendCompletion(
+      UcxTransferShaper::TimePoint deadline,
+      UcxTransferShaper::Callback callback);
+
+  /// Reserves inbound link time for 'bytes', independently of sends.
+  UcxTransferShaper::TimePoint reserveShapedReceive(std::size_t bytes);
+
+  /// Runs 'callback' at 'deadline' without blocking UCX progress.
+  void scheduleShapedReceiveCompletion(
+      UcxTransferShaper::TimePoint deadline,
+      UcxTransferShaper::Callback callback);
+
   /// Looks up the EndpointRef associated with a raw UCP endpoint handle.
   /// Used by the Acceptor's active-message callback to resolve the endpoint
   /// that received a handshake request.
@@ -215,6 +238,12 @@ class Communicator {
   // Generated once at initialization. Used by the Acceptor to determine
   // if a connecting source is in the same process (intra-node transfer).
   uint64_t workerId_{0};
+
+  // Benchmark-only link model, present only when the rate is configured.
+  double simulatedGBytesPerSecond_{0.0};
+  int64_t simulatedLatencyUs_{0};
+  std::unique_ptr<UcxTransferShaper> outboundTransferShaper_;
+  std::unique_ptr<UcxTransferShaper> inboundTransferShaper_;
 
   // Queue of endpoints that need cleanup, populated by callbacks.
   // UCX callbacks cannot call progress functions (like closeBlocking),

@@ -18,7 +18,11 @@
 #include <ucxx/api.h>
 #include <ucxx/utils/ucx.h>
 #include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
@@ -57,6 +61,40 @@ std::shared_ptr<Communicator> Communicator::initAndGet(
     std::uniform_int_distribution<uint64_t> dist;
     instancePtr_->workerId_ = dist(gen);
     LOG(INFO) << "Communicator workerId=" << instancePtr_->workerId_;
+
+    // Benchmark only: per-worker link rate for cross-worker payloads.
+    if (const char* encodedBandwidth =
+            std::getenv("VELOX_UCX_SIMULATED_CUDA_IPC_GBYTES_PER_SECOND")) {
+      const std::string_view value{encodedBandwidth};
+      double parsedBandwidth = 0.0;
+      const auto [end, error] = std::from_chars(
+          value.data(),
+          value.data() + value.size(),
+          parsedBandwidth,
+          std::chars_format::general);
+      VELOX_USER_CHECK(
+          error == std::errc{} && end == value.data() + value.size() &&
+              std::isfinite(parsedBandwidth) && parsedBandwidth >= 0.0,
+          "VELOX_UCX_SIMULATED_CUDA_IPC_GBYTES_PER_SECOND must be a "
+          "non-negative finite number, got '{}'",
+          value);
+      instancePtr_->simulatedGBytesPerSecond_ = parsedBandwidth;
+    }
+    if (const char* encodedLatency =
+            std::getenv("VELOX_UCX_SIMULATED_CUDA_IPC_LATENCY_US")) {
+      const std::string_view value{encodedLatency};
+      uint64_t parsedLatency = 0;
+      const auto [end, error] = std::from_chars(
+          value.data(), value.data() + value.size(), parsedLatency);
+      VELOX_USER_CHECK(
+          error == std::errc{} && end == value.data() + value.size() &&
+              parsedLatency <=
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+          "VELOX_UCX_SIMULATED_CUDA_IPC_LATENCY_US must be a non-negative "
+          "integer, got '{}'",
+          value);
+      instancePtr_->simulatedLatencyUs_ = static_cast<int64_t>(parsedLatency);
+    }
     auto logLevel = CudfConfig::getInstance().exchangeLogLevel;
     LOG(INFO) << "ucx-exchange VLOG level set to " << logLevel;
     if (logLevel > 0) {
@@ -93,6 +131,9 @@ std::shared_ptr<Communicator> Communicator::getInstance() {
 }
 
 Communicator::~Communicator() {
+  // Stop timer callbacks while UCX and communicator state is still alive.
+  outboundTransferShaper_.reset();
+  inboundTransferShaper_.reset();
   listener_.reset();
   // Note: worker_->flush() was removed - it only applies to RMA (Remote Memory
   // Access) operations like ucp_put/ucp_get, which this code doesn't use.
@@ -113,6 +154,17 @@ void Communicator::run() {
           << CudfConfig::getInstance().ucxxBlockingProgress << std::endl;
 
   running_.store(true);
+  if (transferShapingEnabled()) {
+    outboundTransferShaper_ = std::make_unique<UcxTransferShaper>(
+        simulatedGBytesPerSecond_,
+        std::chrono::microseconds(simulatedLatencyUs_));
+    inboundTransferShaper_ = std::make_unique<UcxTransferShaper>(
+        simulatedGBytesPerSecond_,
+        std::chrono::microseconds(simulatedLatencyUs_));
+    LOG(INFO) << "[UCX-SHAPER] cross-worker payload bandwidth="
+              << simulatedGBytesPerSecond_
+              << " GB/s latency=" << simulatedLatencyUs_ << " us";
+  }
   // Force CUDA context creation.
   auto cudaStatus = cudaFree(0);
   VELOX_CHECK(
@@ -351,6 +403,32 @@ void Communicator::deferEndpointCleanup(std::shared_ptr<EndpointRef> ep) {
   VLOG(3) << "Deferring endpoint cleanup to main loop";
   deferredEndpointCleanup_.push(ep);
   signalWorker();
+}
+
+UcxTransferShaper::TimePoint Communicator::reserveShapedSend(
+    std::size_t bytes) {
+  VELOX_CHECK_NOT_NULL(outboundTransferShaper_);
+  return outboundTransferShaper_->reserve(bytes);
+}
+
+void Communicator::scheduleShapedSendCompletion(
+    UcxTransferShaper::TimePoint deadline,
+    UcxTransferShaper::Callback callback) {
+  VELOX_CHECK_NOT_NULL(outboundTransferShaper_);
+  outboundTransferShaper_->scheduleAt(deadline, std::move(callback));
+}
+
+UcxTransferShaper::TimePoint Communicator::reserveShapedReceive(
+    std::size_t bytes) {
+  VELOX_CHECK_NOT_NULL(inboundTransferShaper_);
+  return inboundTransferShaper_->reserve(bytes);
+}
+
+void Communicator::scheduleShapedReceiveCompletion(
+    UcxTransferShaper::TimePoint deadline,
+    UcxTransferShaper::Callback callback) {
+  VELOX_CHECK_NOT_NULL(inboundTransferShaper_);
+  inboundTransferShaper_->scheduleAt(deadline, std::move(callback));
 }
 
 void Communicator::deferRequestCleanup(std::shared_ptr<ucxx::Request> request) {
