@@ -36,13 +36,12 @@ namespace facebook::velox::ucx_exchange {
 
 struct PackedTableWithStream;
 
-/// Compression mode used by one exchange output operator. The two fused
-/// frame-of-reference (FOR) modes store transformed integers differently, but
-/// both are identified as kFusedFor in the metadata sent to the receiver.
+/// Compression mode used by one exchange output operator. Fused
+/// frame-of-reference (FOR) is identified as kFusedFor in the metadata sent to
+/// the receiver.
 enum class ExchangeCompression {
   kNone,
   kFusedForBitpacked,
-  kFusedForByteAligned,
   kCascaded,
 };
 

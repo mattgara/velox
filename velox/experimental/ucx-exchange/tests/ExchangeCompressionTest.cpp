@@ -266,7 +266,6 @@ class ExchangeCompressionTest : public testing::Test {
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   void expectFusedFor(
       std::vector<Packet>& packets,
-      bool bitpacked,
       const std::vector<int32_t>& values) {
     size_t rowStart = 0;
     rmm::cuda_stream consumer;
@@ -294,8 +293,8 @@ class ExchangeCompressionTest : public testing::Test {
         ++numericTiles;
         numericRows += segment.element_count;
         EXPECT_LE(segment.element_count, rowsPerTile);
-        EXPECT_EQ(segment.is_bitpacked(), bitpacked);
-        EXPECT_EQ(segment.wire_width, bitpacked ? 5 : 1);
+        EXPECT_EQ(segment.layout, cudf::detail::fused_for_layout::bitpacked);
+        EXPECT_EQ(segment.wire_width, 5);
       }
       EXPECT_EQ(numericTiles, (packet.rows + rowsPerTile - 1) / rowsPerTile);
       EXPECT_EQ(numericRows, packet.rows);
@@ -337,16 +336,12 @@ TEST(ExchangeCompressionConfigTest, parsesSupportedSelectorNames) {
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   modes.emplace_back(
       "fused-for-bitpacked", ExchangeCompression::kFusedForBitpacked);
-  modes.emplace_back(
-      "fused-for-byte-aligned", ExchangeCompression::kFusedForByteAligned);
 #endif
   for (const auto& [name, mode] : modes) {
     EXPECT_EQ(parseExchangeCompression(name), mode);
   }
 #if !VELOX_UCX_TEST_HAS_FUSED_FOR
   EXPECT_THROW(parseExchangeCompression("fused-for-bitpacked"), VeloxUserError);
-  EXPECT_THROW(
-      parseExchangeCompression("fused-for-byte-aligned"), VeloxUserError);
 #endif
 }
 
@@ -423,7 +418,6 @@ TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRowsAndRawStorage) {
   std::vector<const char*> modes{"none", "cascaded"};
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   modes.push_back("fused-for-bitpacked");
-  modes.push_back("fused-for-byte-aligned");
 #endif
   for (const auto* mode : modes) {
     SCOPED_TRACE(mode);
@@ -454,7 +448,6 @@ TEST_F(ExchangeCompressionTest, unevenSplitSkipsEmptyDestinations) {
   std::vector<const char*> modes{"none", "cascaded"};
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   modes.push_back("fused-for-bitpacked");
-  modes.push_back("fused-for-byte-aligned");
 #endif
   auto values = forValues();
   values.push_back(7);
@@ -496,7 +489,7 @@ TEST_F(ExchangeCompressionTest, restoresFusedForPayloadOnConsumerStream) {
   auto column = makeColumn(values, producer);
   auto payload = packExchangePayload(
       cudf::table_view{std::vector<cudf::column_view>{column->view()}},
-      ExchangeCompression::kFusedForByteAligned,
+      ExchangeCompression::kFusedForBitpacked,
       producer,
       memoryResource,
       memoryResource);
@@ -521,7 +514,7 @@ TEST_F(ExchangeCompressionTest, restoresTypedEmptyFusedForPayload) {
   auto column = makeColumn({}, stream_);
   auto payload = packExchangePayload(
       cudf::table_view{std::vector<cudf::column_view>{column->view()}},
-      ExchangeCompression::kFusedForByteAligned,
+      ExchangeCompression::kFusedForBitpacked,
       stream_,
       memoryResource,
       memoryResource);
@@ -606,67 +599,55 @@ TEST_F(ExchangeCompressionTest, processDefaultSupportsQueryOverride) {
       forValues(),
       {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}});
   ASSERT_EQ(fused.size(), 1);
-  expectFusedFor(fused, true, forValues());
+  expectFusedFor(fused, forValues());
 #endif
   EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "cascaded");
 }
 
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
-TEST_F(
-    ExchangeCompressionTest,
-    bothForLayoutsUseExplicit32KiBTilesOnBothRoutes) {
+TEST_F(ExchangeCompressionTest, fusedForUsesExplicit32KiBTilesOnBothRoutes) {
   const auto values = forValues();
-  for (const auto* mode : {"fused-for-bitpacked", "fused-for-byte-aligned"}) {
-    SCOPED_TRACE(mode);
-    for (int partitions : {1, 2}) {
-      SCOPED_TRACE(partitions);
-      auto packets = produce(
-          values, {{CudfConfig::kUcxExchangeCompression, mode}}, partitions);
-      ASSERT_EQ(packets.size(), partitions);
-      for (int destination = 0; destination < partitions; ++destination) {
-        EXPECT_EQ(packets[destination].destination, destination);
-        EXPECT_EQ(packets[destination].rows, values.size() / partitions);
-      }
-      expectCompressionStats(packets);
-      expectFusedFor(
-          packets, std::string_view{mode} == "fused-for-bitpacked", values);
+  for (int partitions : {1, 2}) {
+    SCOPED_TRACE(partitions);
+    auto packets = produce(
+        values,
+        {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}},
+        partitions);
+    ASSERT_EQ(packets.size(), partitions);
+    for (int destination = 0; destination < partitions; ++destination) {
+      EXPECT_EQ(packets[destination].destination, destination);
+      EXPECT_EQ(packets[destination].rows, values.size() / partitions);
     }
+    expectCompressionStats(packets);
+    expectFusedFor(packets, values);
   }
 }
 
 TEST_F(
     ExchangeCompressionTest,
-    processForDefaultsAndQueryChoicesRemainIndependent) {
+    processForDefaultAndQueryChoiceRemainIndependent) {
   const auto values = forValues();
-  for (const auto* mode : {"fused-for-bitpacked", "fused-for-byte-aligned"}) {
-    SCOPED_TRACE(mode);
-    CudfConfig::getInstance().initialize(
-        {{CudfConfig::kUcxExchangeCompression, mode}});
-    const auto defaultMode = parseExchangeCompression(mode);
-    EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, mode);
-    // An unrelated initialization must not reset the configured default.
-    CudfConfig::getInstance().initialize({});
+  CudfConfig::getInstance().initialize(
+      {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}});
+  EXPECT_EQ(
+      CudfConfig::getInstance().exchangeCompression, "fused-for-bitpacked");
+  // An unrelated initialization must not reset the configured default.
+  CudfConfig::getInstance().initialize({});
 
-    auto inherited = produce(values, {}, 2);
-    ASSERT_EQ(inherited.size(), 2);
-    expectFusedFor(
-        inherited,
-        defaultMode == ExchangeCompression::kFusedForBitpacked,
-        values);
+  auto inherited = produce(values, {}, 2);
+  ASSERT_EQ(inherited.size(), 2);
+  expectFusedFor(inherited, values);
 
-    const auto* otherMode =
-        defaultMode == ExchangeCompression::kFusedForBitpacked
-        ? "fused-for-byte-aligned"
-        : "fused-for-bitpacked";
-    auto overridden =
-        produce(values, {{CudfConfig::kUcxExchangeCompression, otherMode}}, 2);
-    ASSERT_EQ(overridden.size(), 2);
-    expectFusedFor(
-        overridden,
-        std::string_view{otherMode} == "fused-for-bitpacked",
-        values);
-    EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, mode);
+  auto overridden =
+      produce(values, {{CudfConfig::kUcxExchangeCompression, "none"}}, 2);
+  ASSERT_EQ(overridden.size(), 2);
+  for (auto& packet : overridden) {
+    auto metadata = unwrapExchangePayloadMetadata(
+        std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
+    EXPECT_EQ(metadata.codec, ExchangePayloadCodec::kNone);
   }
+  EXPECT_EQ(
+      CudfConfig::getInstance().exchangeCompression, "fused-for-bitpacked");
 }
 #endif
 
@@ -674,7 +655,6 @@ TEST_F(ExchangeCompressionTest, emptyInputProducesNoPacketsForAnyMode) {
   std::vector<const char*> modes{"none", "cascaded"};
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   modes.push_back("fused-for-bitpacked");
-  modes.push_back("fused-for-byte-aligned");
 #endif
   for (const auto* mode : modes) {
     SCOPED_TRACE(mode);

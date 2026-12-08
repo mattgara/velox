@@ -38,14 +38,7 @@ constexpr std::string_view kFusedForUnavailable{
 #if VELOX_UCX_HAS_FUSED_FOR
 constexpr std::size_t kFusedForTileBytes = 32 * 1024;
 
-cudf::detail::fused_for_options fusedForOptions(
-    ExchangeCompression compression) {
-  return cudf::detail::fused_for_options{
-      kFusedForTileBytes,
-      compression == ExchangeCompression::kFusedForBitpacked
-          ? cudf::detail::fused_for_layout::bitpacked
-          : cudf::detail::fused_for_layout::byte_aligned};
-}
+constexpr cudf::detail::fused_for_options kFusedForOptions{kFusedForTileBytes};
 #endif
 
 [[noreturn]] void fusedForUnavailable() {
@@ -157,15 +150,13 @@ ExchangeCompression parseExchangeCompression(std::string_view value) {
   if (value == "cascaded") {
     return ExchangeCompression::kCascaded;
   }
-  if (value == "fused-for-bitpacked" || value == "fused-for-byte-aligned") {
+  if (value == "fused-for-bitpacked") {
     VELOX_USER_CHECK(VELOX_UCX_HAS_FUSED_FOR, kFusedForUnavailable);
-    return value == "fused-for-bitpacked"
-        ? ExchangeCompression::kFusedForBitpacked
-        : ExchangeCompression::kFusedForByteAligned;
+    return ExchangeCompression::kFusedForBitpacked;
   }
   VELOX_USER_FAIL(
       "Unsupported cuDF exchange compression '{}'. Expected none, "
-      "fused-for-bitpacked, fused-for-byte-aligned, or cascaded",
+      "fused-for-bitpacked, or cascaded",
       value);
 }
 
@@ -193,7 +184,6 @@ PackedExchangePayload packExchangePayload(
           temporaryMemoryResource,
           outputMemoryResource);
     case ExchangeCompression::kFusedForBitpacked:
-    case ExchangeCompression::kFusedForByteAligned:
 #if VELOX_UCX_HAS_FUSED_FOR
       return makeFusedForPayload(
           cudf::detail::pack_fused_for(
@@ -201,7 +191,7 @@ PackedExchangePayload packExchangePayload(
               stream,
               cudf::memory_resources{
                   outputMemoryResource, temporaryMemoryResource},
-              fusedForOptions(effectiveCompression)));
+              kFusedForOptions));
 #else
       fusedForUnavailable();
 #endif
@@ -218,15 +208,14 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
     rmm::device_async_resource_ref outputMemoryResource) {
   VELOX_CHECK_GT(input.num_columns(), 0);
 
-  if (compression == ExchangeCompression::kFusedForBitpacked ||
-      compression == ExchangeCompression::kFusedForByteAligned) {
+  if (compression == ExchangeCompression::kFusedForBitpacked) {
 #if VELOX_UCX_HAS_FUSED_FOR
     auto packed = cudf::detail::contiguous_split_fused_for(
         input,
         std::span<const cudf::size_type>{splits},
         stream,
         cudf::memory_resources{outputMemoryResource, temporaryMemoryResource},
-        fusedForOptions(compression));
+        kFusedForOptions);
     std::vector<PackedExchangePayload> result;
     result.reserve(packed.size());
     for (auto& partition : packed) {
