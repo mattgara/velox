@@ -201,6 +201,8 @@ class ExchangeCompressionTest : public testing::Test {
       EXPECT_EQ(received->stream, consumer_);
       EXPECT_EQ(received->numRows, packet.rows);
       EXPECT_EQ(received->tableView().num_rows(), packet.rows);
+      // Queue accounting counts the GPU memory that holds the table.
+      EXPECT_GE(received->gpuDataSize(), packet.rows * sizeof(int32_t));
       uncompressedBytes += static_cast<int64_t>(cudf::packed_size(
           received->tableView(),
           consumer_,

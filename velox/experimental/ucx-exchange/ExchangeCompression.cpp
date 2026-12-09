@@ -211,7 +211,7 @@ std::unique_ptr<PackedTableWithStream> restoreExchangePayload(
           stream,
           withTempMr(data->memory_resource()));
       return std::make_unique<PackedTableWithStream>(
-          std::move(table), stream, envelope.logicalDataSize, numRows);
+          std::move(table), stream, numRows);
     }
     case ExchangePayloadCodec::kFusedFor:
 #if VELOX_UCX_HAS_FUSED_FOR

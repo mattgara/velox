@@ -22,6 +22,13 @@ cudf::table_view PackedTableWithStream::tableView() const {
   return table ? table->view() : packedTable->table;
 }
 
+size_t PackedTableWithStream::gpuDataSize() const {
+  if (packedTable) {
+    return packedTable->data.gpu_data->size();
+  }
+  return table ? table->alloc_size() : 0;
+}
+
 void UcxExchangeQueue::noMoreSources() {
   std::vector<ContinuePromise> promises;
   {
