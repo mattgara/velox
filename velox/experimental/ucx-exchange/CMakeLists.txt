@@ -28,7 +28,6 @@ set(
   EndpointRef.cpp
   NetUtil.cpp
   IntraNodeTransferRegistry.cpp
-  ExchangeCompressionWire.cpp
   ExchangeCompression.cpp
 )
 

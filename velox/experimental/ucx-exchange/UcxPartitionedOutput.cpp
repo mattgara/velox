@@ -92,9 +92,7 @@ UcxPartitionedOutput::UcxPartitionedOutput(
           CudfConfig::getInstance().partitionedOutputBatchRows)),
       eagerFlush_(
           eagerFlush || ctx->queryConfig().partitionedOutputEagerFlush()),
-      compression_(parseExchangeCompression(ctx->queryConfig().get<std::string>(
-          CudfConfig::kUcxExchangeCompression,
-          CudfConfig::getInstance().exchangeCompression))) {
+      compression_(exchangeCompression(ctx->queryConfig())) {
   VELOX_CHECK_NOT_NULL(
       queueManager, "UcxPartitionedOutput requires an output queue manager");
   VELOX_CHECK(

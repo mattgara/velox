@@ -41,10 +41,13 @@ class UcxExchangeClient : public exec::ExchangeClient {
   /// each split URL names the partition its source fetches.
   /// @param numberOfConsumers Number of UcxExchange operators sharing this
   /// client.
+  /// @param compression Exchange compression mode of the consuming query,
+  /// which its sources use to restore what they receive.
   UcxExchangeClient(
       std::string taskId,
       int destination,
-      int32_t numberOfConsumers);
+      int32_t numberOfConsumers,
+      ExchangeCompression compression);
 
   ~UcxExchangeClient() override;
 
@@ -83,6 +86,7 @@ class UcxExchangeClient : public exec::ExchangeClient {
   // Handy for ad-hoc logging.
   const std::string taskId_;
   const int32_t maxQueuedColumns_;
+  const ExchangeCompression compression_;
 
   const std::shared_ptr<UcxExchangeQueue> queue_;
 

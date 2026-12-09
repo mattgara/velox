@@ -22,6 +22,7 @@
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
+#include "velox/experimental/ucx-exchange/ExchangeCompression.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
@@ -79,10 +80,12 @@ class UcxExchangeSource
 
   virtual ~UcxExchangeSource() = default;
 
-  // factory method to create a UCX exchange source.
+  // factory method to create a UCX exchange source. 'compression' is the
+  // exchange compression mode of the receiving query.
   static std::shared_ptr<UcxExchangeSource> create(
       std::string_view taskId,
       std::string_view url,
+      ExchangeCompression compression,
       const std::shared_ptr<UcxExchangeQueue>& queue);
 
   bool supportsMetrics() const {
@@ -157,6 +160,7 @@ class UcxExchangeSource
   /// @param port The portnumber of the upstream UcxExchangeServer
   /// @param partitionKey the partition identifier that the remote task is
   /// writing to
+  /// @param compression the exchange compression mode of the receiving query
   /// @param queue the queue of packed tables that we write to when data is
   /// available
   explicit UcxExchangeSource(
@@ -165,6 +169,7 @@ class UcxExchangeSource
       std::string_view host,
       uint16_t port,
       const PartitionKey& partitionKey,
+      ExchangeCompression compression,
       const std::shared_ptr<UcxExchangeQueue> queue);
 
   // Extracts taskId and destinationId from the path part of the task URL
@@ -255,6 +260,9 @@ class UcxExchangeSource
   const PartitionKey partitionKey_;
   const uint32_t
       partitionKeyHash_; // A hash of above, used to create unique tags.
+  // Exchange compression mode of the receiving query, which restores the
+  // received payloads.
+  const ExchangeCompression compression_;
 
   std::atomic<ReceiverState> state_;
 

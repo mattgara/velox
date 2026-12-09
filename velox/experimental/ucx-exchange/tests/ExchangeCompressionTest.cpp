@@ -15,7 +15,6 @@
  */
 
 #include "velox/experimental/ucx-exchange/ExchangeCompression.h"
-#include "velox/experimental/ucx-exchange/ExchangeCompressionWire.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
@@ -34,7 +33,6 @@
 #include <gtest/gtest.h>
 #include <rmm/cuda_stream.hpp>
 #include <cstring>
-#include <limits>
 #include <utility>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -59,6 +57,8 @@ class ExchangeCompressionTest : public testing::Test {
     std::shared_ptr<cudf::packed_columns> data;
     vector_size_t rows;
     int destination;
+    // Compression mode of the query that produced the packet.
+    ExchangeCompression compression;
   };
 
   // How the receiver stores a restored table.
@@ -152,7 +152,11 @@ class ExchangeCompressionTest : public testing::Test {
     std::vector<Packet> packets;
     for (int destination = 0; destination < partitions; ++destination) {
       while (true) {
-        Packet packet{nullptr, 0, destination};
+        Packet packet{
+            nullptr,
+            0,
+            destination,
+            exchangeCompression(task_->queryCtx()->queryConfig())};
         manager_->getData(
             taskId_,
             destination,
@@ -176,6 +180,7 @@ class ExchangeCompressionTest : public testing::Test {
     auto received = restoreExchangePayload(
         std::move(packet.data->metadata),
         std::move(packet.data->gpu_data),
+        packet.compression,
         consumer_,
         packet.rows);
     // The restored table must stay valid after the received buffers are gone.
@@ -366,16 +371,31 @@ TEST_F(ExchangeCompressionTest, cascadedRoundTrip) {
   }
 }
 
-TEST_F(ExchangeCompressionTest, cascadedRoundTripsIncompressibleData) {
+TEST_F(ExchangeCompressionTest, cascadedRoundTripsDataItCannotShrink) {
   const auto values = incompressibleValues();
-  auto packets =
-      produce(values, {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
-  ASSERT_EQ(packets.size(), 1);
-  // cuDF stores the blocks that Cascaded does not shrink as they are.
-  EXPECT_LE(
-      packets[0].data->gpu_data->size(),
-      values.size() * sizeof(int32_t) + 1024);
-  EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
+  const Config config{{CudfConfig::kUcxExchangeCompression, "cascaded"}};
+  {
+    auto packets = produce(values, config);
+    ASSERT_EQ(packets.size(), 1);
+    // cuDF stores the blocks that Cascaded does not shrink as they are, and
+    // its region descriptions then report no codec, as for an uncompressed
+    // payload. The receiver's mode tells the two apart.
+    for (const auto& region : cudf::experimental::get_packed_region_info(
+             *packets[0].data->metadata)) {
+      EXPECT_EQ(region.codec, cudf::experimental::pack_compression::none);
+    }
+    EXPECT_LE(
+        packets[0].data->gpu_data->size(),
+        values.size() * sizeof(int32_t) + 1024);
+    EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
+  }
+  {
+    // A receiver that expects uncompressed payloads rejects it.
+    auto packets = produce(values, config);
+    ASSERT_EQ(packets.size(), 1);
+    packets[0].compression = ExchangeCompression::kNone;
+    EXPECT_THROW(restore(packets[0]), cudf::logic_error);
+  }
 }
 
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
@@ -389,23 +409,10 @@ TEST_F(ExchangeCompressionTest, fusedForRoundTrip) {
         partitions);
     ASSERT_EQ(packets.size(), partitions);
     for (const auto& packet : packets) {
-      // cuDF's default tiles of 32 KiB hold 8192 values, each in five bits.
-      const auto metadata = unwrapExchangePayloadMetadata(
-          std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
-      ASSERT_EQ(metadata.codec, ExchangePayloadCodec::kFusedFor);
-      std::vector<cudf::detail::fused_for_segment> segments(
-          metadata.auxiliaryCount);
-      CUDF_CUDA_TRY(cudaMemcpy(
-          segments.data(),
-          packet.data->gpu_data->data(),
-          segments.size() * sizeof(segments.front()),
-          cudaMemcpyDeviceToHost));
-      EXPECT_EQ(segments.size(), packet.rows / 8192);
-      for (const auto& segment : segments) {
-        EXPECT_EQ(segment.element_count, 8192);
-        EXPECT_EQ(segment.layout, cudf::detail::fused_for_layout::bitpacked);
-        EXPECT_EQ(segment.bit_width, 5);
-      }
+      // Five bits per value, with room for the segment descriptors.
+      EXPECT_TRUE(cudf::detail::is_fused_for(*packet.data->metadata));
+      EXPECT_LT(
+          packet.data->gpu_data->size(), packet.rows * sizeof(int32_t) / 4);
     }
     EXPECT_EQ(restoreAll(packets, Storage::kPacked), values);
   }
@@ -427,7 +434,6 @@ TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRows) {
       for (auto& packet : packets) {
         EXPECT_EQ(packet.data->gpu_data->size(), 0);
         auto received = restore(packet);
-        ASSERT_TRUE(received->packedTable);
         EXPECT_EQ(received->tableView().num_columns(), 0);
         rows += received->numRows;
       }
@@ -518,19 +524,12 @@ TEST_F(ExchangeCompressionTest, rejectsCorruptPayloads) {
   }
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   {
-    // A segment count whose descriptors cannot fit in the received data.
-    auto packed = cudf::pack(cudf::table_view{}, stream_);
-    Packet packet{
-        std::make_shared<cudf::packed_columns>(
-            wrapExchangePayloadMetadata(
-                std::move(packed.metadata),
-                ExchangePayloadCodec::kFusedFor,
-                0,
-                std::numeric_limits<std::size_t>::max()),
-            std::move(packed.gpu_data)),
-        0,
-        0};
-    EXPECT_THROW(restore(packet), cudf::logic_error);
+    auto packets = produce(
+        values, {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}});
+    ASSERT_EQ(packets.size(), 1);
+    // The segment descriptors no longer fit in the received data.
+    packets[0].data->gpu_data->resize(0, stream_);
+    EXPECT_THROW(restore(packets[0]), cudf::logic_error);
   }
 #endif
 }

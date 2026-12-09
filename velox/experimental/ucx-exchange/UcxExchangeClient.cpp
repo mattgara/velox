@@ -23,9 +23,11 @@ namespace facebook::velox::ucx_exchange {
 UcxExchangeClient::UcxExchangeClient(
     std::string taskId,
     int destination,
-    int32_t numberOfConsumers)
+    int32_t numberOfConsumers,
+    ExchangeCompression compression)
     : taskId_{std::move(taskId)},
       maxQueuedColumns_(kDefaultMaxQueuedColumns),
+      compression_(compression),
       queue_(std::make_shared<UcxExchangeQueue>(numberOfConsumers)) {
   VELOX_CHECK_GE(
       destination, 0, "Exchange client destination must not be negative");
@@ -45,7 +47,8 @@ void UcxExchangeClient::addRemoteTaskId(std::string_view remoteTaskId) {
     }
 
     std::shared_ptr<UcxExchangeSource> source;
-    source = UcxExchangeSource::create(taskId_, *remoteTaskIdIt, queue_);
+    source = UcxExchangeSource::create(
+        taskId_, *remoteTaskIdIt, compression_, queue_);
 
     if (closed_) {
       toClose = std::move(source);

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "velox/core/QueryConfig.h"
 #include "velox/vector/TypeAliases.h"
 
 #include <cudf/contiguous_split.hpp>
@@ -59,6 +60,9 @@ struct PackedExchangePayload {
 /// for an unknown mode or when fused FOR is not available in this build.
 ExchangeCompression parseExchangeCompression(std::string_view value);
 
+/// Returns the compression mode `config` selects, or the process default.
+ExchangeCompression exchangeCompression(const core::QueryConfig& config);
+
 /// Packs `input` for sending. The payload is allocated from `mr`, temporary
 /// memory from the temporary memory resource.
 PackedExchangePayload packExchangePayload(
@@ -76,12 +80,13 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
-/// Restores a received payload of any compression mode on `stream`. The
-/// result keeps the producer's row count, which a table without columns cannot
-/// report.
+/// Restores a received payload on `stream`. `compression` is the mode of the
+/// receiving query, which matches the producer's. The result keeps the
+/// producer's row count, which a table without columns cannot report.
 std::unique_ptr<PackedTableWithStream> restoreExchangePayload(
     std::unique_ptr<std::vector<uint8_t>> metadata,
     std::unique_ptr<rmm::device_buffer> data,
+    ExchangeCompression compression,
     cuda::stream_ref stream,
     vector_size_t numRows);
 

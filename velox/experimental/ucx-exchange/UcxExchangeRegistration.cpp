@@ -21,6 +21,7 @@
 #include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/ucx-exchange/ExchangeCompression.h"
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeClient.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
@@ -80,7 +81,10 @@ void registerUcxTransports() {
             // tables instead.
             checkCudfEnabledForUcx(context.queryConfig);
             return std::make_shared<UcxExchangeClient>(
-                context.taskId, context.destination, context.numberOfConsumers);
+                context.taskId,
+                context.destination,
+                context.numberOfConsumers,
+                exchangeCompression(context.queryConfig));
           },
           [](int32_t operatorId,
              exec::DriverCtx* ctx,

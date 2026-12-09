@@ -71,6 +71,7 @@ UcxExchangeSource::UcxExchangeSource(
     std::string_view host,
     uint16_t port,
     const PartitionKey& partitionKey,
+    ExchangeCompression compression,
     const std::shared_ptr<UcxExchangeQueue> queue)
     : CommElement(communicator),
       host_(host),
@@ -78,6 +79,7 @@ UcxExchangeSource::UcxExchangeSource(
       taskId_(taskId),
       partitionKey_(partitionKey),
       partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
+      compression_(compression),
       queue_(std::move(queue)) {
   setState(ReceiverState::Created);
 }
@@ -86,6 +88,7 @@ UcxExchangeSource::UcxExchangeSource(
 std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
     std::string_view taskId,
     std::string_view url,
+    ExchangeCompression compression,
     const std::shared_ptr<UcxExchangeQueue>& queue) {
   folly::Uri uri(url);
   // Note that there is no distinct schema for the UCXX exchange.
@@ -96,8 +99,8 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
   int port = uri.port() + 3;
   std::shared_ptr<Communicator> communicator = Communicator::getInstance();
   auto key = extractTaskAndDestinationId(uri.path());
-  auto source = std::shared_ptr<UcxExchangeSource>(
-      new UcxExchangeSource(communicator, taskId, host, port, key, queue));
+  auto source = std::shared_ptr<UcxExchangeSource>(new UcxExchangeSource(
+      communicator, taskId, host, port, key, compression, queue));
   // register the exchange source with the communicator. This makes sure that
   // "progress" is called.
   communicator->registerCommElement(source);
@@ -615,6 +618,7 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
     auto data = restoreExchangePayload(
         std::move(ptr->metadata.cudfMetadata),
         std::move(ptr->dataBuf),
+        compression_,
         ptr->stream,
         ptr->metadata.numRows);
 
@@ -780,6 +784,7 @@ void UcxExchangeSource::onIntraNodeData(
   auto tableWithStream = restoreExchangePayload(
       std::move(data->metadata),
       std::move(data->gpu_data),
+      compression_,
       consumerStream,
       numRows);
 

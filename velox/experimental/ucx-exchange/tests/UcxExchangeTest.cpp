@@ -855,7 +855,10 @@ TEST_F(UcxExchangeFocusedTest, sharedClientSurvivesOneExchangeClose) {
   auto sinkTask =
       createExchangeTask(sinkTaskId, rowType, partitionId, exchangeNodeId);
   auto exchangeClient = std::make_shared<UcxExchangeClient>(
-      sinkTask->taskId(), sinkTask->destination(), numSinkDrivers);
+      sinkTask->taskId(),
+      sinkTask->destination(),
+      numSinkDrivers,
+      exchangeCompression(sinkTask->queryCtx()->queryConfig()));
 
   auto split = remoteSplit(srcTaskId, partitionId);
   auto remoteConnectorSplit =
