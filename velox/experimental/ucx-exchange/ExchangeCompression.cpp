@@ -90,9 +90,6 @@ std::unique_ptr<PackedTableWithStream> keepPacked(
 }
 
 #if VELOX_UCX_HAS_FUSED_FOR
-constexpr cudf::detail::fused_for_options kFusedForOptions{
-    .tile_bytes = 32 * 1024};
-
 PackedExchangePayload fusedForPayload(
     cudf::detail::fused_for_packed_columns packed) {
   auto metadata = wrapExchangePayloadMetadata(
@@ -141,8 +138,7 @@ PackedExchangePayload packExchangePayload(
     case ExchangeCompression::kFusedFor:
 #if VELOX_UCX_HAS_FUSED_FOR
       return fusedForPayload(
-          cudf::detail::pack_fused_for(
-              input, stream, withTempMr(mr), kFusedForOptions));
+          cudf::detail::pack_fused_for(input, {}, stream, withTempMr(mr)));
 #else
       VELOX_UNSUPPORTED(kFusedForUnavailable);
 #endif
@@ -177,7 +173,7 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
     case ExchangeCompression::kFusedFor:
 #if VELOX_UCX_HAS_FUSED_FOR
       for (auto& part : cudf::detail::contiguous_split_fused_for(
-               input, splits, stream, withTempMr(mr), kFusedForOptions)) {
+               input, splits, {}, stream, withTempMr(mr))) {
         payloads.push_back(fusedForPayload(std::move(part)));
       }
       return payloads;

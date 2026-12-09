@@ -389,7 +389,7 @@ TEST_F(ExchangeCompressionTest, fusedForRoundTrip) {
         partitions);
     ASSERT_EQ(packets.size(), partitions);
     for (const auto& packet : packets) {
-      // The operator encodes 32 KiB tiles of 8192 values, each in five bits.
+      // cuDF's default tiles of 32 KiB hold 8192 values, each in five bits.
       const auto metadata = unwrapExchangePayloadMetadata(
           std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
       ASSERT_EQ(metadata.codec, ExchangePayloadCodec::kFusedFor);
@@ -404,7 +404,7 @@ TEST_F(ExchangeCompressionTest, fusedForRoundTrip) {
       for (const auto& segment : segments) {
         EXPECT_EQ(segment.element_count, 8192);
         EXPECT_EQ(segment.layout, cudf::detail::fused_for_layout::bitpacked);
-        EXPECT_EQ(segment.wire_width, 5);
+        EXPECT_EQ(segment.bit_width, 5);
       }
     }
     EXPECT_EQ(restoreAll(packets, Storage::kPacked), values);
