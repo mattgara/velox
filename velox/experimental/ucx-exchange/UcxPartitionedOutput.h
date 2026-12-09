@@ -143,7 +143,7 @@ class UcxPartitionedOutput : public exec::Operator,
       cuda::stream_ref stream);
 
   // Records the uncompressed and transmitted bytes of a payload when this
-  // operator compresses its output, plus its auxiliary count when it has one.
+  // operator compresses its output.
   void recordCompressionStats(const PackedExchangePayload& payload);
 
   const std::weak_ptr<UcxOutputQueueManager> queueManager_;

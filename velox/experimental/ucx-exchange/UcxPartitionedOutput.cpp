@@ -122,24 +122,19 @@ void UcxPartitionedOutput::recordCompressionStats(
     return;
   }
 
-  // A payload sent uncompressed because compression did not reduce its size
-  // still counts, so the ratio of the two counters reflects the bytes sent.
+  // Every payload counts, so the ratio of the two counters reflects the bytes
+  // sent.
   auto lockedStats = stats_.wlock();
   lockedStats->addRuntimeStat(
       std::string(IterativeVectorSerializer::kCompressionInputBytes),
       RuntimeCounter(
-          static_cast<int64_t>(payload.logicalDataSize),
+          static_cast<int64_t>(payload.uncompressedSize),
           RuntimeCounter::Unit::kBytes));
   lockedStats->addRuntimeStat(
       std::string(IterativeVectorSerializer::kCompressedBytes),
       RuntimeCounter(
           static_cast<int64_t>(payload.packed->gpu_data->size()),
           RuntimeCounter::Unit::kBytes));
-  if (payload.auxiliaryCount > 0) {
-    lockedStats->addRuntimeStat(
-        "exchangeCompressionAuxiliaryCount",
-        RuntimeCounter(static_cast<int64_t>(payload.auxiliaryCount)));
-  }
 }
 
 std::unique_ptr<cudf::packed_columns> UcxPartitionedOutput::packForExchange(

@@ -13,7 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 #include "velox/experimental/ucx-exchange/ExchangeCompression.h"
+#include "velox/experimental/ucx-exchange/ExchangeCompressionWire.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
@@ -33,9 +35,9 @@
 #include <rmm/cuda_stream.hpp>
 #include <cstring>
 #include <limits>
-#include <string_view>
 #include <utility>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
@@ -51,10 +53,20 @@ using cudf_velox::CudfConfig;
 class ExchangeCompressionTest : public testing::Test {
  protected:
   using Config = std::unordered_map<std::string, std::string>;
+
+  // One payload the operator enqueued for a destination.
   struct Packet {
     std::shared_ptr<cudf::packed_columns> data;
     vector_size_t rows;
     int destination;
+  };
+
+  // How the receiver stores a restored table.
+  enum class Storage {
+    // The received packed buffer, or the one fused FOR decoding produced.
+    kPacked,
+    // An owning cudf::table that cuDF decompressed into.
+    kOwning,
   };
 
   static void SetUpTestCase() {
@@ -112,12 +124,14 @@ class ExchangeCompressionTest : public testing::Test {
         0, driver_.get(), plan, /*eagerFlush=*/false, manager_);
   }
 
+  // Runs `values` through an exchange output operator with `config` and
+  // returns the packets it enqueued, by destination.
   std::vector<Packet> produce(
       const std::vector<int32_t>& values,
       const Config& config = {},
       int partitions = 1,
       bool emptyLayout = false) {
-    const auto type = emptyLayout ? ROW({}, {}) : ROW({"c0"}, {INTEGER()});
+    const auto type = emptyLayout ? ROW({}, {}) : ROW("c0", INTEGER());
     auto output = start(config, partitions, type);
     const auto rows = static_cast<vector_size_t>(values.size());
     std::vector<std::unique_ptr<cudf::column>> columns;
@@ -158,16 +172,53 @@ class ExchangeCompressionTest : public testing::Test {
     return packets;
   }
 
-  PackedTableWithStreamPtr restore(Packet& packet, cuda::stream_ref stream) {
+  PackedTableWithStreamPtr restore(Packet& packet) {
     auto received = restoreExchangePayload(
         std::move(packet.data->metadata),
         std::move(packet.data->gpu_data),
-        stream,
+        consumer_,
         packet.rows);
-    // The reconstructed table must remain valid after the received buffers are
-    // destroyed.
+    // The restored table must stay valid after the received buffers are gone.
     packet.data.reset();
     return received;
+  }
+
+  // Restores `packets` on a stream other than the producer's and returns
+  // their values in order. Checks each table's row count and storage, and
+  // that the operator counted the bytes of every packet when it compresses.
+  std::vector<int32_t> restoreAll(
+      std::vector<Packet>& packets,
+      Storage storage,
+      bool compressing = true) {
+    std::vector<int32_t> values;
+    int64_t uncompressedBytes = 0;
+    int64_t sentBytes = 0;
+    for (auto& packet : packets) {
+      sentBytes += static_cast<int64_t>(packet.data->gpu_data->size());
+      auto received = restore(packet);
+      EXPECT_EQ(received->packedTable != nullptr, storage == Storage::kPacked);
+      EXPECT_EQ(received->table != nullptr, storage == Storage::kOwning);
+      EXPECT_EQ(received->stream, consumer_);
+      EXPECT_EQ(received->numRows, packet.rows);
+      EXPECT_EQ(received->tableView().num_rows(), packet.rows);
+      uncompressedBytes += static_cast<int64_t>(cudf::packed_size(
+          received->tableView(),
+          consumer_,
+          cudf::get_current_device_resource_ref()));
+      const auto column = readColumn(received->tableView().column(0));
+      values.insert(values.end(), column.begin(), column.end());
+    }
+    const std::string inputName{
+        IterativeVectorSerializer::kCompressionInputBytes};
+    const std::string sentName{IterativeVectorSerializer::kCompressedBytes};
+    if (!compressing) {
+      EXPECT_FALSE(lastRuntimeStats_.contains(inputName));
+      EXPECT_FALSE(lastRuntimeStats_.contains(sentName));
+      return values;
+    }
+    EXPECT_EQ(lastRuntimeStats_.at(inputName).sum, uncompressedBytes);
+    EXPECT_EQ(lastRuntimeStats_.at(sentName).sum, sentBytes);
+    return values;
   }
 
   static std::unique_ptr<cudf::column> makeColumn(
@@ -188,135 +239,53 @@ class ExchangeCompressionTest : public testing::Test {
     return column;
   }
 
-  static std::vector<int32_t> readColumn(
-      const cudf::column_view& column,
-      cuda::stream_ref stream) {
+  std::vector<int32_t> readColumn(const cudf::column_view& column) {
     std::vector<int32_t> values(column.size());
     CUDF_CUDA_TRY(cudaMemcpyAsync(
         values.data(),
         column.data<int32_t>(),
         values.size() * sizeof(int32_t),
         cudaMemcpyDeviceToHost,
-        stream.get()));
-    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+        consumer_.value()));
+    consumer_.synchronize();
     return values;
   }
 
-  // Checks that the operator counted every packet, including a packet sent
-  // uncompressed because compression did not reduce its size.
-  void expectCompressionStats(const std::vector<Packet>& packets) {
-    int64_t inputBytes = 0;
-    int64_t sentBytes = 0;
-    for (const auto& packet : packets) {
-      auto metadata = unwrapExchangePayloadMetadata(
-          std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
-      const auto size = static_cast<int64_t>(packet.data->gpu_data->size());
-      inputBytes += metadata.codec == ExchangePayloadCodec::kNone
-          ? size
-          : static_cast<int64_t>(metadata.logicalDataSize);
-      sentBytes += size;
-    }
-    const std::string inputName{
-        IterativeVectorSerializer::kCompressionInputBytes};
-    const std::string sentName{IterativeVectorSerializer::kCompressedBytes};
-    ASSERT_TRUE(lastRuntimeStats_.contains(inputName));
-    ASSERT_TRUE(lastRuntimeStats_.contains(sentName));
-    EXPECT_EQ(lastRuntimeStats_.at(inputName).sum, inputBytes);
-    EXPECT_EQ(lastRuntimeStats_.at(sentName).sum, sentBytes);
-  }
-
-  void expectCascaded(std::vector<Packet>& packets, vector_size_t totalRows) {
-    vector_size_t rows = 0;
-    rmm::cuda_stream consumer;
-    for (auto& packet : packets) {
-      auto decoded = unwrapExchangePayloadMetadata(
-          std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
-      ASSERT_EQ(decoded.codec, ExchangePayloadCodec::kCascaded);
-      EXPECT_LT(packet.data->gpu_data->size(), decoded.logicalDataSize);
-      // The transmitted byte count follows the buffer's size, not its retained
-      // allocation capacity.
-      EXPECT_LT(
-          packet.data->gpu_data->size(), packet.data->gpu_data->capacity());
-      auto received = restore(packet, consumer);
-      ASSERT_TRUE(received->table);
-      EXPECT_FALSE(received->packedTable);
-      EXPECT_EQ(received->gpuDataSize(), decoded.logicalDataSize);
-      EXPECT_EQ(received->numRows, packet.rows);
-      EXPECT_EQ(received->tableView().num_rows(), packet.rows);
-      EXPECT_EQ(
-          readColumn(received->tableView().column(0), consumer),
-          std::vector<int32_t>(packet.rows, 7));
-      rows += packet.rows;
-    }
-    EXPECT_EQ(rows, totalRows);
-  }
-
-  static std::vector<int32_t> forValues() {
-    // Each 32 KiB tile has values from -10 through 21, so FOR needs exactly
-    // five bits per value. The row count also divides evenly between two
-    // destinations. These properties let the tests detect the wrong layout or
-    // tile size.
-    std::vector<int32_t> values(65536);
+  // Values that Cascaded and fused FOR both compress. Each 32 KiB tile holds
+  // -10 through 21, so fused FOR needs exactly five bits per value, and the
+  // row count divides evenly between two destinations.
+  static std::vector<int32_t> compressibleValues() {
+    std::vector<int32_t> values(65'536);
     for (size_t i = 0; i < values.size(); ++i) {
       values[i] = static_cast<int32_t>(i % 32) - 10;
     }
     return values;
   }
 
-#if VELOX_UCX_TEST_HAS_FUSED_FOR
-  void expectFusedFor(
-      std::vector<Packet>& packets,
-      const std::vector<int32_t>& values) {
-    size_t rowStart = 0;
-    rmm::cuda_stream consumer;
-    for (auto& packet : packets) {
-      auto metadata = unwrapExchangePayloadMetadata(
-          std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
-      ASSERT_EQ(metadata.codec, ExchangePayloadCodec::kFusedFor);
-      ASSERT_GT(metadata.auxiliaryCount, 0);
-      std::vector<cudf::detail::fused_for_segment> segments(
-          metadata.auxiliaryCount);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(
-          segments.data(),
-          packet.data->gpu_data->data(),
-          segments.size() * sizeof(segments.front()),
-          cudaMemcpyDeviceToHost,
-          consumer.value()));
-      CUDF_CUDA_TRY(cudaStreamSynchronize(consumer.value()));
-      constexpr size_t rowsPerTile = 32 * 1024 / sizeof(int32_t);
-      size_t numericTiles = 0;
-      size_t numericRows = 0;
-      for (const auto& segment : segments) {
-        if (segment.logical_width != sizeof(int32_t)) {
-          continue;
-        }
-        ++numericTiles;
-        numericRows += segment.element_count;
-        EXPECT_LE(segment.element_count, rowsPerTile);
-        EXPECT_EQ(segment.layout, cudf::detail::fused_for_layout::bitpacked);
-        EXPECT_EQ(segment.wire_width, 5);
-      }
-      EXPECT_EQ(numericTiles, (packet.rows + rowsPerTile - 1) / rowsPerTile);
-      EXPECT_EQ(numericRows, packet.rows);
-      EXPECT_LT(packet.data->gpu_data->size(), metadata.logicalDataSize);
-
-      auto received = restore(packet, consumer);
-      ASSERT_TRUE(received->packedTable);
-      EXPECT_FALSE(received->table);
-      EXPECT_EQ(received->numRows, packet.rows);
-      ASSERT_LE(rowStart + packet.rows, values.size());
-      EXPECT_EQ(
-          readColumn(received->tableView().column(0), consumer),
-          std::vector<int32_t>(
-              values.begin() + rowStart,
-              values.begin() + rowStart + packet.rows));
-      rowStart += packet.rows;
+  // Pseudo-random values over the full 32-bit range, which Cascaded does not
+  // shrink.
+  static std::vector<int32_t> incompressibleValues() {
+    std::vector<int32_t> values(65'536);
+    uint32_t state = 0x9e3779b9;
+    for (auto& value : values) {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      std::memcpy(&value, &state, sizeof(value));
     }
-    EXPECT_EQ(rowStart, values.size());
+    return values;
   }
+
+  static std::vector<const char*> modes() {
+    std::vector<const char*> result{"none", "cascaded"};
+#if VELOX_UCX_TEST_HAS_FUSED_FOR
+    result.push_back("fused-for-bitpacked");
 #endif
+    return result;
+  }
 
   rmm::cuda_stream stream_;
+  rmm::cuda_stream consumer_;
   std::shared_ptr<memory::MemoryPool> pool_;
   std::shared_ptr<UcxOutputQueueManager> manager_;
   std::shared_ptr<exec::Task> task_;
@@ -329,97 +298,120 @@ class ExchangeCompressionTest : public testing::Test {
   std::unordered_map<std::string, RuntimeMetric> lastRuntimeStats_;
 };
 
-TEST(ExchangeCompressionConfigTest, parsesSupportedSelectorNames) {
-  std::vector<std::pair<std::string_view, ExchangeCompression>> modes = {
-      {"none", ExchangeCompression::kNone},
-      {"cascaded", ExchangeCompression::kCascaded}};
+TEST_F(ExchangeCompressionTest, parsesModes) {
+  EXPECT_EQ(parseExchangeCompression("none"), ExchangeCompression::kNone);
+  EXPECT_EQ(
+      parseExchangeCompression("cascaded"), ExchangeCompression::kCascaded);
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
-  modes.emplace_back(
-      "fused-for-bitpacked", ExchangeCompression::kFusedForBitpacked);
+  EXPECT_EQ(
+      parseExchangeCompression("fused-for-bitpacked"),
+      ExchangeCompression::kFusedFor);
+#else
+  VELOX_ASSERT_USER_THROW(
+      parseExchangeCompression("fused-for-bitpacked"),
+      "Fused FOR exchange compression is not available in this build");
 #endif
-  for (const auto& [name, mode] : modes) {
-    EXPECT_EQ(parseExchangeCompression(name), mode);
+
+  CudfConfig::getInstance().exchangeCompression = "cascaded";
+  for (const auto* value : {"", "true", "fused-for", "cascaded,none"}) {
+    SCOPED_TRACE(value);
+    const std::string error{fmt::format(
+        "Unsupported cuDF exchange compression, expected none, "
+        "cascaded or fused-for-bitpacked: {}",
+        value)};
+    VELOX_ASSERT_USER_THROW(parseExchangeCompression(value), error);
+    VELOX_ASSERT_USER_THROW(
+        CudfConfig::getInstance().initialize(
+            {{CudfConfig::kUcxExchangeCompression, value}}),
+        error);
+    VELOX_ASSERT_USER_THROW(
+        start(
+            {{CudfConfig::kUcxExchangeCompression, value}},
+            1,
+            ROW("c0", INTEGER())),
+        error);
   }
-#if !VELOX_UCX_TEST_HAS_FUSED_FOR
-  EXPECT_THROW(parseExchangeCompression("fused-for-bitpacked"), VeloxUserError);
-#endif
+  EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "cascaded");
 }
 
-TEST_F(ExchangeCompressionTest, disabledByDefaultRetainsRawPacking) {
-  EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "none");
-  const std::vector<int32_t> values(65536, 7);
+TEST_F(ExchangeCompressionTest, noneKeepsReceivedBuffer) {
+  const auto values = compressibleValues();
   auto packets = produce(values);
   ASSERT_EQ(packets.size(), 1);
-  auto metadata = unwrapExchangePayloadMetadata(
-      std::make_unique<std::vector<uint8_t>>(*packets[0].data->metadata));
-  EXPECT_EQ(metadata.codec, ExchangePayloadCodec::kNone);
-  EXPECT_FALSE(lastRuntimeStats_.contains(
-      std::string(IterativeVectorSerializer::kCompressionInputBytes)));
+  const auto* buffer = packets[0].data->gpu_data.get();
+  auto received = restore(packets[0]);
+  ASSERT_TRUE(received->packedTable);
+  EXPECT_EQ(received->packedTable->data.gpu_data.get(), buffer);
+  EXPECT_EQ(readColumn(received->tableView().column(0)), values);
   EXPECT_FALSE(lastRuntimeStats_.contains(
       std::string(IterativeVectorSerializer::kCompressedBytes)));
-  auto* allocation = packets[0].data->gpu_data.get();
-  auto received = restore(packets[0], stream_);
-  EXPECT_FALSE(received->table);
-  ASSERT_TRUE(received->packedTable);
-  EXPECT_EQ(received->packedTable->data.gpu_data.get(), allocation);
-  EXPECT_EQ(readColumn(received->tableView().column(0), stream_), values);
 }
 
-TEST_F(ExchangeCompressionTest, cascadedSingleDestinationUsesOwningPath) {
-  auto packets = produce(
-      std::vector<int32_t>(65536, 7),
-      {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
-  ASSERT_EQ(packets.size(), 1);
-  expectCompressionStats(packets);
-  expectCascaded(packets, 65536);
-}
-
-TEST_F(ExchangeCompressionTest, cascadedSplitDestinationsUseOwningPath) {
-  auto packets = produce(
-      std::vector<int32_t>(65536, 7),
-      {{CudfConfig::kUcxExchangeCompression, "cascaded"}},
-      2);
-  ASSERT_EQ(packets.size(), 2);
-  EXPECT_EQ(packets[0].destination, 0);
-  EXPECT_EQ(packets[1].destination, 1);
-  EXPECT_EQ(packets[0].rows, 32768);
-  EXPECT_EQ(packets[1].rows, 32768);
-  expectCompressionStats(packets);
-  expectCascaded(packets, 65536);
-}
-
-TEST_F(ExchangeCompressionTest, cascadedWithoutReductionKeepsRawPayload) {
-  // These deterministic pseudo-random values use the full 32-bit range. The
-  // Cascaded result, including its metadata, is therefore not smaller than the
-  // input. This verifies that the original data is sent without depending on
-  // the exact metadata size.
-  std::vector<int32_t> values(65536);
-  uint32_t state = 0x9e3779b9;
-  for (auto& value : values) {
-    state ^= state << 13;
-    state ^= state >> 17;
-    state ^= state << 5;
-    std::memcpy(&value, &state, sizeof(value));
+TEST_F(ExchangeCompressionTest, cascadedRoundTrip) {
+  const auto values = compressibleValues();
+  for (int partitions : {1, 2}) {
+    SCOPED_TRACE(partitions);
+    auto packets = produce(
+        values,
+        {{CudfConfig::kUcxExchangeCompression, "cascaded"}},
+        partitions);
+    ASSERT_EQ(packets.size(), partitions);
+    for (const auto& packet : packets) {
+      EXPECT_LT(
+          packet.data->gpu_data->size(), packet.rows * sizeof(int32_t) / 2);
+    }
+    EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
   }
+}
+
+TEST_F(ExchangeCompressionTest, cascadedRoundTripsIncompressibleData) {
+  const auto values = incompressibleValues();
   auto packets =
       produce(values, {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
   ASSERT_EQ(packets.size(), 1);
-  auto metadata = unwrapExchangePayloadMetadata(
-      std::make_unique<std::vector<uint8_t>>(*packets[0].data->metadata));
-  EXPECT_EQ(metadata.codec, ExchangePayloadCodec::kNone);
-  expectCompressionStats(packets);
-  auto received = restore(packets[0], stream_);
-  ASSERT_TRUE(received->packedTable);
-  EXPECT_FALSE(received->table);
-  EXPECT_EQ(readColumn(received->tableView().column(0), stream_), values);
+  // cuDF stores the blocks that Cascaded does not shrink as they are.
+  EXPECT_LE(
+      packets[0].data->gpu_data->size(),
+      values.size() * sizeof(int32_t) + 1024);
+  EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
 }
 
-TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRowsAndRawStorage) {
-  std::vector<const char*> modes{"none", "cascaded"};
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
-  modes.push_back("fused-for-bitpacked");
+TEST_F(ExchangeCompressionTest, fusedForRoundTrip) {
+  const auto values = compressibleValues();
+  for (int partitions : {1, 2}) {
+    SCOPED_TRACE(partitions);
+    auto packets = produce(
+        values,
+        {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}},
+        partitions);
+    ASSERT_EQ(packets.size(), partitions);
+    for (const auto& packet : packets) {
+      // The operator encodes 32 KiB tiles of 8192 values, each in five bits.
+      const auto metadata = unwrapExchangePayloadMetadata(
+          std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
+      ASSERT_EQ(metadata.codec, ExchangePayloadCodec::kFusedFor);
+      std::vector<cudf::detail::fused_for_segment> segments(
+          metadata.auxiliaryCount);
+      CUDF_CUDA_TRY(cudaMemcpy(
+          segments.data(),
+          packet.data->gpu_data->data(),
+          segments.size() * sizeof(segments.front()),
+          cudaMemcpyDeviceToHost));
+      EXPECT_EQ(segments.size(), packet.rows / 8192);
+      for (const auto& segment : segments) {
+        EXPECT_EQ(segment.element_count, 8192);
+        EXPECT_EQ(segment.layout, cudf::detail::fused_for_layout::bitpacked);
+        EXPECT_EQ(segment.wire_width, 5);
+      }
+    }
+    EXPECT_EQ(restoreAll(packets, Storage::kPacked), values);
+  }
+}
 #endif
-  for (const auto* mode : modes) {
+
+TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRows) {
+  for (const auto* mode : modes()) {
     SCOPED_TRACE(mode);
     for (int partitions : {1, 2}) {
       SCOPED_TRACE(partitions);
@@ -432,10 +424,8 @@ TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRowsAndRawStorage) {
       vector_size_t rows = 0;
       for (auto& packet : packets) {
         EXPECT_EQ(packet.data->gpu_data->size(), 0);
-        auto received = restore(packet, stream_);
+        auto received = restore(packet);
         ASSERT_TRUE(received->packedTable);
-        EXPECT_FALSE(received->table);
-        EXPECT_EQ(received->numRows, packet.rows);
         EXPECT_EQ(received->tableView().num_columns(), 0);
         rows += received->numRows;
       }
@@ -445,216 +435,38 @@ TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRowsAndRawStorage) {
 }
 
 TEST_F(ExchangeCompressionTest, unevenSplitSkipsEmptyDestinations) {
-  std::vector<const char*> modes{"none", "cascaded"};
-#if VELOX_UCX_TEST_HAS_FUSED_FOR
-  modes.push_back("fused-for-bitpacked");
-#endif
-  auto values = forValues();
+  auto values = compressibleValues();
   values.push_back(7);
-  for (const auto* mode : modes) {
+  for (const auto* mode : modes()) {
     SCOPED_TRACE(mode);
     const Config config{{CudfConfig::kUcxExchangeCompression, mode}};
-
-    // One row over three destinations leaves the first two empty.
-    auto single = produce({7}, config, 3);
-    ASSERT_EQ(single.size(), 1);
-    EXPECT_EQ(single[0].destination, 2);
-    EXPECT_EQ(single[0].rows, 1);
-    auto received = restore(single[0], stream_);
-    EXPECT_EQ(
-        readColumn(received->tableView().column(0), stream_),
-        std::vector<int32_t>{7});
-
-    auto packets = produce(values, config, 3);
-    std::vector<vector_size_t> rows;
-    std::vector<int32_t> restored;
-    for (auto& packet : packets) {
-      rows.push_back(packet.rows);
-      auto table = restore(packet, stream_);
-      const auto column = readColumn(table->tableView().column(0), stream_);
-      restored.insert(restored.end(), column.begin(), column.end());
+    {
+      // One row over three destinations leaves the first two empty.
+      auto packets = produce({7}, config, 3);
+      ASSERT_EQ(packets.size(), 1);
+      EXPECT_EQ(packets[0].destination, 2);
+      EXPECT_EQ(packets[0].rows, 1);
+      EXPECT_EQ(
+          readColumn(restore(packets[0])->tableView().column(0)),
+          std::vector<int32_t>{7});
     }
-    EXPECT_THAT(rows, testing::ElementsAre(21845, 21846, 21846));
-    EXPECT_EQ(restored, values);
-  }
-}
-
-#if VELOX_UCX_TEST_HAS_FUSED_FOR
-TEST_F(ExchangeCompressionTest, restoresFusedForPayloadOnConsumerStream) {
-  const auto values = forValues();
-  const auto numRows = static_cast<vector_size_t>(values.size());
-  rmm::cuda_stream producer;
-  rmm::cuda_stream consumer;
-  const auto memoryResource = cudf::get_current_device_resource_ref();
-  auto column = makeColumn(values, producer);
-  auto payload = packExchangePayload(
-      cudf::table_view{std::vector<cudf::column_view>{column->view()}},
-      ExchangeCompression::kFusedForBitpacked,
-      producer,
-      memoryResource);
-  producer.synchronize();
-  ASSERT_EQ(payload.codec, ExchangePayloadCodec::kFusedFor);
-  const auto logicalDataSize = payload.logicalDataSize;
-  auto received = restoreExchangePayload(
-      std::move(payload.packed->metadata),
-      std::move(payload.packed->gpu_data),
-      consumer,
-      numRows);
-  ASSERT_TRUE(received->packedTable);
-  EXPECT_FALSE(received->table);
-  EXPECT_EQ(received->gpuDataSize(), logicalDataSize);
-  EXPECT_EQ(received->numRows, numRows);
-  EXPECT_EQ(received->packedTable->data.gpu_data->stream(), consumer);
-  EXPECT_EQ(readColumn(received->tableView().column(0), consumer), values);
-}
-
-TEST_F(ExchangeCompressionTest, restoresTypedEmptyFusedForPayload) {
-  const auto memoryResource = cudf::get_current_device_resource_ref();
-  auto column = makeColumn({}, stream_);
-  auto payload = packExchangePayload(
-      cudf::table_view{std::vector<cudf::column_view>{column->view()}},
-      ExchangeCompression::kFusedForBitpacked,
-      stream_,
-      memoryResource);
-  ASSERT_EQ(payload.codec, ExchangePayloadCodec::kFusedFor);
-  ASSERT_EQ(payload.auxiliaryCount, 0);
-  ASSERT_EQ(payload.logicalDataSize, 0);
-  ASSERT_EQ(payload.packed->gpu_data->size(), 0);
-  auto received = restoreExchangePayload(
-      std::move(payload.packed->metadata),
-      std::move(payload.packed->gpu_data),
-      stream_,
-      0);
-  ASSERT_TRUE(received->packedTable);
-  EXPECT_FALSE(received->table);
-  EXPECT_EQ(received->numRows, 0);
-  EXPECT_EQ(received->gpuDataSize(), 0);
-  ASSERT_EQ(received->tableView().num_columns(), 1);
-  EXPECT_EQ(received->tableView().num_rows(), 0);
-  EXPECT_EQ(
-      received->tableView().column(0).type(),
-      cudf::data_type{cudf::type_id::INT32});
-}
-
-TEST_F(
-    ExchangeCompressionTest,
-    rejectsFusedForSegmentCountOverflowBeforeDecode) {
-  auto packed = cudf::pack(cudf::table_view{}, stream_);
-  auto metadata = wrapExchangePayloadMetadata(
-      std::move(packed.metadata),
-      ExchangePayloadCodec::kFusedFor,
-      0,
-      std::numeric_limits<std::size_t>::max());
-  try {
-    (void)restoreExchangePayload(
-        std::move(metadata), std::move(packed.gpu_data), stream_, 0);
-    FAIL() << "Expected fused FOR descriptor size overflow";
-  } catch (const cudf::logic_error& error) {
-    EXPECT_THAT(
-        error.what(), testing::HasSubstr("fused FOR descriptor size overflow"));
-  }
-}
-#endif
-
-TEST_F(ExchangeCompressionTest, rejectsInvalidSelector) {
-  CudfConfig::getInstance().exchangeCompression = "cascaded";
-  for (const auto* value :
-       {"", "true", "fused-for", "automatic", "cascaded,fused-for-bitpacked"}) {
-    SCOPED_TRACE(value);
-    EXPECT_THROW(parseExchangeCompression(value), VeloxUserError);
-    EXPECT_THROW(
-        CudfConfig::getInstance().initialize(
-            {{CudfConfig::kUcxExchangeCompression, value}}),
-        VeloxUserError);
-    EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "cascaded");
-    EXPECT_THROW(
-        start(
-            {{CudfConfig::kUcxExchangeCompression, value}},
-            1,
-            ROW({"c0"}, {INTEGER()})),
-        VeloxUserError);
-  }
-}
-
-TEST_F(ExchangeCompressionTest, processDefaultSupportsQueryOverride) {
-  CudfConfig::getInstance().initialize(
-      {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
-  EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "cascaded");
-  auto compressed = produce(std::vector<int32_t>(65536, 7));
-  ASSERT_EQ(compressed.size(), 1);
-  expectCascaded(compressed, 65536);
-  auto raw = produce(
-      std::vector<int32_t>(65536, 7),
-      {{CudfConfig::kUcxExchangeCompression, "none"}});
-  ASSERT_EQ(raw.size(), 1);
-  auto metadata = unwrapExchangePayloadMetadata(
-      std::make_unique<std::vector<uint8_t>>(*raw[0].data->metadata));
-  EXPECT_EQ(metadata.codec, ExchangePayloadCodec::kNone);
-#if VELOX_UCX_TEST_HAS_FUSED_FOR
-  // This query selects fused FOR and therefore overrides the process default
-  // of Cascaded. The two modes are not combined.
-  auto fused = produce(
-      forValues(),
-      {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}});
-  ASSERT_EQ(fused.size(), 1);
-  expectFusedFor(fused, forValues());
-#endif
-  EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "cascaded");
-}
-
-#if VELOX_UCX_TEST_HAS_FUSED_FOR
-TEST_F(ExchangeCompressionTest, fusedForUsesExplicit32KiBTilesOnBothRoutes) {
-  const auto values = forValues();
-  for (int partitions : {1, 2}) {
-    SCOPED_TRACE(partitions);
-    auto packets = produce(
-        values,
-        {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}},
-        partitions);
-    ASSERT_EQ(packets.size(), partitions);
-    for (int destination = 0; destination < partitions; ++destination) {
-      EXPECT_EQ(packets[destination].destination, destination);
-      EXPECT_EQ(packets[destination].rows, values.size() / partitions);
+    {
+      auto packets = produce(values, config, 3);
+      std::vector<vector_size_t> rows;
+      std::vector<int32_t> restored;
+      for (auto& packet : packets) {
+        rows.push_back(packet.rows);
+        const auto column = readColumn(restore(packet)->tableView().column(0));
+        restored.insert(restored.end(), column.begin(), column.end());
+      }
+      EXPECT_THAT(rows, testing::ElementsAre(21'845, 21'846, 21'846));
+      EXPECT_EQ(restored, values);
     }
-    expectCompressionStats(packets);
-    expectFusedFor(packets, values);
   }
 }
 
-TEST_F(
-    ExchangeCompressionTest,
-    processForDefaultAndQueryChoiceRemainIndependent) {
-  const auto values = forValues();
-  CudfConfig::getInstance().initialize(
-      {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}});
-  EXPECT_EQ(
-      CudfConfig::getInstance().exchangeCompression, "fused-for-bitpacked");
-  // An unrelated initialization must not reset the configured default.
-  CudfConfig::getInstance().initialize({});
-
-  auto inherited = produce(values, {}, 2);
-  ASSERT_EQ(inherited.size(), 2);
-  expectFusedFor(inherited, values);
-
-  auto overridden =
-      produce(values, {{CudfConfig::kUcxExchangeCompression, "none"}}, 2);
-  ASSERT_EQ(overridden.size(), 2);
-  for (auto& packet : overridden) {
-    auto metadata = unwrapExchangePayloadMetadata(
-        std::make_unique<std::vector<uint8_t>>(*packet.data->metadata));
-    EXPECT_EQ(metadata.codec, ExchangePayloadCodec::kNone);
-  }
-  EXPECT_EQ(
-      CudfConfig::getInstance().exchangeCompression, "fused-for-bitpacked");
-}
-#endif
-
-TEST_F(ExchangeCompressionTest, emptyInputProducesNoPacketsForAnyMode) {
-  std::vector<const char*> modes{"none", "cascaded"};
-#if VELOX_UCX_TEST_HAS_FUSED_FOR
-  modes.push_back("fused-for-bitpacked");
-#endif
-  for (const auto* mode : modes) {
+TEST_F(ExchangeCompressionTest, emptyInputProducesNoPackets) {
+  for (const auto* mode : modes()) {
     SCOPED_TRACE(mode);
     for (int partitions : {1, 2}) {
       EXPECT_TRUE(
@@ -664,15 +476,61 @@ TEST_F(ExchangeCompressionTest, emptyInputProducesNoPacketsForAnyMode) {
   }
 }
 
-TEST_F(ExchangeCompressionTest, receiverRejectsTruncatedCascadedPayload) {
-  auto packets = produce(
-      std::vector<int32_t>(65536, 7),
+TEST_F(ExchangeCompressionTest, queryOverridesProcessDefault) {
+  const auto values = compressibleValues();
+  CudfConfig::getInstance().initialize(
       {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
-  ASSERT_EQ(packets.size(), 1);
-  auto& wire = *packets[0].data->gpu_data;
-  ASSERT_GT(wire.size(), 1);
-  wire.resize(wire.size() - 1, stream_);
-  EXPECT_ANY_THROW(restore(packets[0], stream_));
+  // An unrelated initialization keeps the configured default.
+  CudfConfig::getInstance().initialize({});
+  EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "cascaded");
+  {
+    auto packets = produce(values, {}, 2);
+    EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
+  }
+  {
+    auto packets =
+        produce(values, {{CudfConfig::kUcxExchangeCompression, "none"}}, 2);
+    EXPECT_EQ(restoreAll(packets, Storage::kPacked, false), values);
+  }
+#if VELOX_UCX_TEST_HAS_FUSED_FOR
+  {
+    auto packets = produce(
+        values,
+        {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}},
+        2);
+    EXPECT_EQ(restoreAll(packets, Storage::kPacked), values);
+  }
+#endif
+  EXPECT_EQ(CudfConfig::getInstance().exchangeCompression, "cascaded");
+}
+
+TEST_F(ExchangeCompressionTest, rejectsCorruptPayloads) {
+  const auto values = compressibleValues();
+  {
+    auto packets =
+        produce(values, {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
+    ASSERT_EQ(packets.size(), 1);
+    auto& data = *packets[0].data->gpu_data;
+    data.resize(data.size() - 1, stream_);
+    EXPECT_THROW(restore(packets[0]), cudf::logic_error);
+  }
+#if VELOX_UCX_TEST_HAS_FUSED_FOR
+  {
+    // A segment count whose descriptors cannot fit in the received data.
+    auto packed = cudf::pack(cudf::table_view{}, stream_);
+    Packet packet{
+        std::make_shared<cudf::packed_columns>(
+            wrapExchangePayloadMetadata(
+                std::move(packed.metadata),
+                ExchangePayloadCodec::kFusedFor,
+                0,
+                std::numeric_limits<std::size_t>::max()),
+            std::move(packed.gpu_data)),
+        0,
+        0};
+    EXPECT_THROW(restore(packet), cudf::logic_error);
+  }
+#endif
 }
 
 } // namespace

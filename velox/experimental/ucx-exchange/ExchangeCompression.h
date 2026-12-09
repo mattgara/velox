@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include "velox/experimental/ucx-exchange/ExchangeCompressionWire.h"
 #include "velox/vector/TypeAliases.h"
 
 #include <cudf/contiguous_split.hpp>
@@ -29,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -36,56 +36,49 @@ namespace facebook::velox::ucx_exchange {
 
 struct PackedTableWithStream;
 
-/// Compression mode used by one exchange output operator. Fused
-/// frame-of-reference (FOR) is identified as kFusedFor in the metadata sent to
-/// the receiver.
+/// Compression applied to the tables an exchange output operator sends.
 enum class ExchangeCompression {
   kNone,
-  kFusedForBitpacked,
+  /// nvCOMP Cascaded through cuDF's prepared pack, which leaves the parts that
+  /// do not compress well uncompressed.
   kCascaded,
+  /// cuDF's fused frame-of-reference (FOR) encoding, which encodes while it
+  /// packs or splits.
+  kFusedFor,
 };
 
-/// Contains the cuDF metadata and GPU data to send, together with the codec the
-/// receiver must use. If Cascaded does not make the data smaller, `codec` is
-/// kNone and `packed` contains the original uncompressed data.
+/// A packed table ready to send, with the size it had before compression.
 struct PackedExchangePayload {
+  /// cuDF metadata and GPU data to send.
   std::unique_ptr<cudf::packed_columns> packed;
-  ExchangePayloadCodec codec{ExchangePayloadCodec::kNone};
   /// Size of the packed GPU data before compression.
-  std::size_t logicalDataSize{0};
-  /// Number of fused FOR segments. Zero for other codecs.
-  std::size_t auxiliaryCount{0};
+  std::size_t uncompressedSize{0};
 };
 
 /// Converts a configuration value to a compression mode. Throws a user error
 /// for an unknown mode or when fused FOR is not available in this build.
 ExchangeCompression parseExchangeCompression(std::string_view value);
 
-/// Packs one table for transfer using `compression`. The returned `codec`
-/// tells the receiver how to decode the data. Cascaded may return kNone when
-/// its compressed output is not smaller than the original packed data. The
-/// payload is allocated from `mr`, temporary memory from the temporary memory
-/// resource.
+/// Packs `input` for sending. The payload is allocated from `mr`, temporary
+/// memory from the temporary memory resource.
 PackedExchangePayload packExchangePayload(
     cudf::table_view input,
     ExchangeCompression compression,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
-/// Splits `input` at the requested row offsets and packs each result using
-/// `compression`. Fused FOR splits and compresses in one cuDF operation. Other
-/// modes split first. Results remain in the same order as the requested ranges.
+/// Splits `input` at `splits` and packs each part as packExchangePayload()
+/// does, in order.
 std::vector<PackedExchangePayload> splitExchangePayloads(
     cudf::table_view input,
-    const std::vector<cudf::size_type>& splits,
+    std::span<const cudf::size_type> splits,
     ExchangeCompression compression,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
-/// Reconstructs a received table using the codec stored in `metadata`.
-/// Uncompressed and fused FOR data remain in packed cuDF storage. Cascaded
-/// decompression returns an owning cudf::table. The result retains `stream`
-/// and the row count reported by the producer.
+/// Restores a received payload of any compression mode on `stream`. The
+/// result keeps the producer's row count, which a table without columns cannot
+/// report.
 std::unique_ptr<PackedTableWithStream> restoreExchangePayload(
     std::unique_ptr<std::vector<uint8_t>> metadata,
     std::unique_ptr<rmm::device_buffer> data,
