@@ -145,8 +145,8 @@ void UcxPartitionedOutput::recordCompressionStats(
 std::unique_ptr<cudf::packed_columns> UcxPartitionedOutput::packForExchange(
     cudf::table_view tableView,
     cuda::stream_ref stream) {
-  auto payload = packExchangePayload(
-      tableView, compression_, stream, get_temp_mr(), get_output_mr());
+  auto payload =
+      packExchangePayload(tableView, compression_, stream, get_output_mr());
   recordCompressionStats(payload);
   return std::move(payload.packed);
 }
@@ -636,7 +636,7 @@ void UcxPartitionedOutput::splitAndEnqueue(
       offsets.size() + 1, numPartitions_, "mismatch in numPartitions_");
 
   auto partitions = splitExchangePayloads(
-      tableView, offsets, compression_, stream, get_temp_mr(), get_output_mr());
+      tableView, offsets, compression_, stream, get_output_mr());
 
   // Synchronize before enqueueing. UCXX/UCX is not stream-aware and could
   // otherwise transfer a payload before the split or compression kernels have

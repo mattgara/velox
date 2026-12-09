@@ -29,8 +29,13 @@
 #define VELOX_UCX_HAS_FUSED_FOR 0
 #endif
 
+#include "velox/experimental/cudf/CudfNoDefaults.h"
+
 namespace facebook::velox::ucx_exchange {
 namespace {
+
+using cudf_velox::tempMrs;
+using cudf_velox::withTempMr;
 
 constexpr std::string_view kFusedForUnavailable{
     "Fused FOR exchange compression is not available in this build"};
@@ -49,8 +54,7 @@ PackedExchangePayload makePayload(
     cudf::packed_columns packed,
     ExchangeCompression compression,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temporaryMemoryResource,
-    rmm::device_async_resource_ref outputMemoryResource) {
+    rmm::device_async_resource_ref mr) {
   VELOX_CHECK_NOT_NULL(packed.metadata);
   VELOX_CHECK_NOT_NULL(packed.gpu_data);
   const auto logicalDataSize = packed.gpu_data->size();
@@ -66,20 +70,16 @@ PackedExchangePayload makePayload(
   auto options = cudf::experimental::pack_options{};
   options.compression = cudf::experimental::pack_compression::cascaded;
   auto plan = cudf::experimental::make_pack_plan_builder(
-                  *raw.packed,
-                  options,
-                  stream,
-                  cudf::memory_resources{
-                      temporaryMemoryResource, temporaryMemoryResource})
+                  *raw.packed, options, stream, tempMrs())
                   .build();
   const auto sizes = plan.sizes();
   VELOX_CHECK_EQ(sizes.uncompressed_payload_bytes, logicalDataSize);
-  auto output = std::make_unique<rmm::device_buffer>(
-      sizes.payload_bytes, stream, outputMemoryResource);
+  auto output =
+      std::make_unique<rmm::device_buffer>(sizes.payload_bytes, stream, mr);
   auto result = cudf::experimental::pack_into(
       plan,
       std::span<uint8_t>{static_cast<uint8_t*>(output->data()), output->size()},
-      cudf::memory_resources{temporaryMemoryResource, temporaryMemoryResource});
+      tempMrs());
   VELOX_CHECK_LE(result.payload_bytes, output->size());
 
   // pack_into() finishes reading the original packed data before it returns.
@@ -164,8 +164,7 @@ PackedExchangePayload packExchangePayload(
     cudf::table_view input,
     ExchangeCompression compression,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temporaryMemoryResource,
-    rmm::device_async_resource_ref outputMemoryResource) {
+    rmm::device_async_resource_ref mr) {
   // A table without columns has no data to compress, and fused FOR needs at
   // least one column.
   const auto effectiveCompression =
@@ -174,24 +173,15 @@ PackedExchangePayload packExchangePayload(
     case ExchangeCompression::kNone:
     case ExchangeCompression::kCascaded:
       return makePayload(
-          cudf::pack(
-              input,
-              stream,
-              cudf::memory_resources{
-                  outputMemoryResource, temporaryMemoryResource}),
+          cudf::pack(input, stream, withTempMr(mr)),
           effectiveCompression,
           stream,
-          temporaryMemoryResource,
-          outputMemoryResource);
+          mr);
     case ExchangeCompression::kFusedForBitpacked:
 #if VELOX_UCX_HAS_FUSED_FOR
       return makeFusedForPayload(
           cudf::detail::pack_fused_for(
-              input,
-              stream,
-              cudf::memory_resources{
-                  outputMemoryResource, temporaryMemoryResource},
-              kFusedForOptions));
+              input, stream, withTempMr(mr), kFusedForOptions));
 #else
       fusedForUnavailable();
 #endif
@@ -204,8 +194,7 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
     const std::vector<cudf::size_type>& splits,
     ExchangeCompression compression,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temporaryMemoryResource,
-    rmm::device_async_resource_ref outputMemoryResource) {
+    rmm::device_async_resource_ref mr) {
   VELOX_CHECK_GT(input.num_columns(), 0);
 
   if (compression == ExchangeCompression::kFusedForBitpacked) {
@@ -214,7 +203,7 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
         input,
         std::span<const cudf::size_type>{splits},
         stream,
-        cudf::memory_resources{outputMemoryResource, temporaryMemoryResource},
+        withTempMr(mr),
         kFusedForOptions);
     std::vector<PackedExchangePayload> result;
     result.reserve(packed.size());
@@ -233,19 +222,12 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
       "Unsupported exchange compression mode");
 
   auto packed = cudf::contiguous_split(
-      input,
-      std::span<const cudf::size_type>{splits},
-      stream,
-      cudf::memory_resources{outputMemoryResource, temporaryMemoryResource});
+      input, std::span<const cudf::size_type>{splits}, stream, withTempMr(mr));
   std::vector<PackedExchangePayload> result;
   result.reserve(packed.size());
   for (auto& partition : packed) {
-    result.push_back(makePayload(
-        std::move(partition.data),
-        compression,
-        stream,
-        temporaryMemoryResource,
-        outputMemoryResource));
+    result.push_back(
+        makePayload(std::move(partition.data), compression, stream, mr));
   }
   return result;
 }

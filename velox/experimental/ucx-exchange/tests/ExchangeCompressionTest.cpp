@@ -491,7 +491,6 @@ TEST_F(ExchangeCompressionTest, restoresFusedForPayloadOnConsumerStream) {
       cudf::table_view{std::vector<cudf::column_view>{column->view()}},
       ExchangeCompression::kFusedForBitpacked,
       producer,
-      memoryResource,
       memoryResource);
   producer.synchronize();
   ASSERT_EQ(payload.codec, ExchangePayloadCodec::kFusedFor);
@@ -516,7 +515,6 @@ TEST_F(ExchangeCompressionTest, restoresTypedEmptyFusedForPayload) {
       cudf::table_view{std::vector<cudf::column_view>{column->view()}},
       ExchangeCompression::kFusedForBitpacked,
       stream_,
-      memoryResource,
       memoryResource);
   ASSERT_EQ(payload.codec, ExchangePayloadCodec::kFusedFor);
   ASSERT_EQ(payload.auxiliaryCount, 0);

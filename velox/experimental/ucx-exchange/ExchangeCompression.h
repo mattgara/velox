@@ -63,13 +63,14 @@ ExchangeCompression parseExchangeCompression(std::string_view value);
 
 /// Packs one table for transfer using `compression`. The returned `codec`
 /// tells the receiver how to decode the data. Cascaded may return kNone when
-/// its compressed output is not smaller than the original packed data.
+/// its compressed output is not smaller than the original packed data. The
+/// payload is allocated from `mr`, temporary memory from the temporary memory
+/// resource.
 PackedExchangePayload packExchangePayload(
     cudf::table_view input,
     ExchangeCompression compression,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temporaryMemoryResource,
-    rmm::device_async_resource_ref outputMemoryResource);
+    rmm::device_async_resource_ref mr);
 
 /// Splits `input` at the requested row offsets and packs each result using
 /// `compression`. Fused FOR splits and compresses in one cuDF operation. Other
@@ -79,8 +80,7 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
     const std::vector<cudf::size_type>& splits,
     ExchangeCompression compression,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref temporaryMemoryResource,
-    rmm::device_async_resource_ref outputMemoryResource);
+    rmm::device_async_resource_ref mr);
 
 /// Reconstructs a received table using the codec stored in `metadata`.
 /// Uncompressed and fused FOR data remain in packed cuDF storage. Cascaded
