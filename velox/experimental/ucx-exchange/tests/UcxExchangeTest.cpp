@@ -997,7 +997,7 @@ TEST_F(UcxExchangeFocusedTest, restoreErrorFailsQuery) {
   rmm::mr::limiting_resource_adaptor noMemory{
       rmm::mr::cuda_memory_resource{}, 0};
   std::vector<std::string> compressing{"cascaded"};
-#if __has_include(<cudf/detail/fused_for.hpp>)
+#if __has_include(<cudf/fused_for.hpp>)
   compressing.push_back("fused-for-bitpacked");
 #endif
   for (const auto& mode : compressing) {

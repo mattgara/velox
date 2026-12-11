@@ -21,9 +21,9 @@
 
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
-#if __has_include(<cudf/detail/fused_for.hpp>)
+#if __has_include(<cudf/fused_for.hpp>)
 #define VELOX_UCX_HAS_FUSED_FOR 1
-#include <cudf/detail/fused_for.hpp>
+#include <cudf/fused_for.hpp>
 #else
 #define VELOX_UCX_HAS_FUSED_FOR 0
 #endif
@@ -96,7 +96,7 @@ std::unique_ptr<cudf::packed_table> keepPacked(cudf::packed_columns packed) {
 #if VELOX_UCX_HAS_FUSED_FOR
 PackedExchangePayload fusedForPayload(cudf::packed_columns packed) {
   const auto decodedSize =
-      cudf::detail::get_fused_for_info(*packed.metadata).decoded_size;
+      cudf::experimental::get_fused_for_info(*packed.metadata).decoded_size;
   return {
       std::make_unique<cudf::packed_columns>(std::move(packed)), decodedSize};
 }
@@ -142,7 +142,8 @@ PackedExchangePayload packExchangePayload(
     case ExchangeCompression::kFusedFor:
 #if VELOX_UCX_HAS_FUSED_FOR
       return fusedForPayload(
-          cudf::detail::pack_fused_for(input, {}, stream, withTempMr(mr)));
+          cudf::experimental::pack_fused_for(
+              input, {}, stream, withTempMr(mr)));
 #else
       VELOX_UNSUPPORTED(kFusedForUnavailable);
 #endif
@@ -176,7 +177,7 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
     }
     case ExchangeCompression::kFusedFor:
 #if VELOX_UCX_HAS_FUSED_FOR
-      for (auto& part : cudf::detail::contiguous_split_fused_for(
+      for (auto& part : cudf::experimental::contiguous_split_fused_for(
                input, splits, {}, stream, withTempMr(mr))) {
         payloads.push_back(fusedForPayload(std::move(part)));
       }
@@ -194,9 +195,9 @@ RestoredTable restoreExchangePayload(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
 #if VELOX_UCX_HAS_FUSED_FOR
-  if (cudf::detail::is_fused_for(*packed.metadata)) {
+  if (cudf::experimental::is_fused_for(*packed.metadata)) {
     return keepPacked(
-        cudf::detail::decode_fused_for(
+        cudf::experimental::decode_fused_for(
             std::move(packed), stream, withTempMr(mr)));
   }
 #endif

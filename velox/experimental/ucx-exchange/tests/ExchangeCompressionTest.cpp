@@ -20,9 +20,9 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/contiguous_split.hpp>
-#if __has_include(<cudf/detail/fused_for.hpp>)
+#if __has_include(<cudf/fused_for.hpp>)
 #define VELOX_UCX_TEST_HAS_FUSED_FOR 1
-#include <cudf/detail/fused_for.hpp>
+#include <cudf/fused_for.hpp>
 #else
 #define VELOX_UCX_TEST_HAS_FUSED_FOR 0
 #endif
@@ -419,7 +419,7 @@ TEST_F(ExchangeCompressionTest, fusedForRoundTrip) {
     ASSERT_EQ(packets.size(), partitions);
     for (const auto& packet : packets) {
       // Five bits per value, with room for the segment descriptors.
-      EXPECT_TRUE(cudf::detail::is_fused_for(*packet.data->metadata));
+      EXPECT_TRUE(cudf::experimental::is_fused_for(*packet.data->metadata));
       EXPECT_LT(
           packet.data->gpu_data->size(), packet.rows * sizeof(int32_t) / 4);
     }
