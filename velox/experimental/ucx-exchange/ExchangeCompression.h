@@ -17,25 +17,22 @@
 #pragma once
 
 #include "velox/core/QueryConfig.h"
-#include "velox/vector/TypeAliases.h"
 
 #include <cudf/contiguous_split.hpp>
+#include <cudf/table/table.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace facebook::velox::ucx_exchange {
-
-struct PackedTableWithStream;
 
 /// Compression applied to the tables an exchange output operator sends.
 enum class ExchangeCompression {
@@ -80,14 +77,20 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);
 
-/// Restores a received payload on `stream`. `compression` is the mode of the
-/// receiving query, which matches the producer's. The result keeps the
-/// producer's row count, which a table without columns cannot report.
-std::unique_ptr<PackedTableWithStream> restoreExchangePayload(
-    std::unique_ptr<std::vector<uint8_t>> metadata,
-    std::unique_ptr<rmm::device_buffer> data,
+/// A restored table: packed columns kept as received or as fused FOR decoding
+/// produced them, or an owning table that Cascaded decompression produced.
+using RestoredTable = std::
+    variant<std::unique_ptr<cudf::packed_table>, std::unique_ptr<cudf::table>>;
+
+/// Restores received packed columns on `stream`, allocating decoded data from
+/// `mr`. `compression` is the mode of the receiving query. cuDF identifies
+/// fused FOR metadata but offers no test for Cascaded metadata, so every worker
+/// of a query must use the same mode. Throws a user error when Cascaded data
+/// reaches a receiver with another mode.
+RestoredTable restoreExchangePayload(
+    cudf::packed_columns packed,
     ExchangeCompression compression,
     cuda::stream_ref stream,
-    vector_size_t numRows);
+    rmm::device_async_resource_ref mr);
 
 } // namespace facebook::velox::ucx_exchange

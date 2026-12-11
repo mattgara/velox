@@ -28,14 +28,18 @@
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <chrono>
 #include <future>
 #include <memory>
 #include <sstream>
 #include <vector>
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
@@ -855,10 +859,7 @@ TEST_F(UcxExchangeFocusedTest, sharedClientSurvivesOneExchangeClose) {
   auto sinkTask =
       createExchangeTask(sinkTaskId, rowType, partitionId, exchangeNodeId);
   auto exchangeClient = std::make_shared<UcxExchangeClient>(
-      sinkTask->taskId(),
-      sinkTask->destination(),
-      numSinkDrivers,
-      exchangeCompression(sinkTask->queryCtx()->queryConfig()));
+      sinkTask->taskId(), sinkTask->destination(), numSinkDrivers);
 
   auto split = remoteSplit(srcTaskId, partitionId);
   auto remoteConnectorSplit =
@@ -909,6 +910,104 @@ TEST_F(UcxExchangeFocusedTest, sharedClientSurvivesOneExchangeClose) {
   EXPECT_EQ(rowsReceived, static_cast<uint64_t>(numChunks) * numRowsPerChunk);
 
   queueManager()->removeTask(srcTaskId);
+}
+
+// UcxExchange restores received data on its driver thread, so data it cannot
+// restore fails the query instead of the worker process.
+TEST_F(UcxExchangeFocusedTest, restoreErrorFailsQuery) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousCompression = config.exchangeCompression;
+  const auto previousIntraNode = config.intraNodeExchange;
+  const auto previousOutputMr = cudf_velox::output_mr_;
+  SCOPE_EXIT {
+    config.exchangeCompression = previousCompression;
+    config.intraNodeExchange = previousIntraNode;
+    cudf_velox::output_mr_ = previousOutputMr;
+  };
+  // Enough rows for Cascaded to compress: it sends smaller tables as they are,
+  // which every receiver reads.
+  constexpr int kRows = 20'000;
+  auto generator = std::make_shared<UcxTestData>();
+  generator->initialize(kRows);
+  const auto rowType = generator->getRowType();
+
+  // Sends one table, which the producing query compresses with 'mode'.
+  const auto send = [&](const std::string& mode) {
+    const auto srcTaskId = getUniqueTaskPrefix() + "restoreErrorSource";
+    auto srcTask = createPartitionedOutputTask(
+        srcTaskId,
+        pool_,
+        rowType,
+        1,
+        {},
+        FOUR_GBYTES,
+        {{cudf_velox::CudfConfig::kUcxExchangeCompression, mode}});
+    queueManager()->initializeTask(
+        srcTask, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+    SourceDriverMock source(srcTask, 1, 1, kRows, generator);
+    source.run();
+    source.joinThreads();
+    return srcTaskId;
+  };
+
+  // Reads what 'srcTaskId' sent through a UcxExchange on this thread, with the
+  // process default compression.
+  const auto receive = [&](const std::string& srcTaskId) {
+    core::PlanNodeId exchangeNodeId;
+    auto sinkTask =
+        createExchangeTask(srcTaskId + "Sink", rowType, 0, exchangeNodeId);
+    auto client = std::make_shared<UcxExchangeClient>(sinkTask->taskId(), 0, 1);
+    client->addRemoteTaskId(
+        std::dynamic_pointer_cast<exec::RemoteConnectorSplit>(
+            remoteSplit(srcTaskId, 0).connectorSplit)
+            ->taskId);
+    client->noMoreRemoteTasks();
+    DriverCtx driverCtx(sinkTask, 0, 0, kUngroupedGroupId, 0);
+    UcxExchange exchange(
+        0, &driverCtx, sinkTask->planFragment().planNode, client);
+    SCOPE_EXIT {
+      exchange.close();
+      client->close();
+      queueManager()->removeTask(srcTaskId);
+    };
+    while (!exchange.isFinished()) {
+      ContinueFuture future;
+      if (exchange.isBlocked(&future) == BlockingReason::kNotBlocked) {
+        exchange.getOutput();
+      } else {
+        future.wait();
+      }
+    }
+  };
+
+  config.exchangeCompression = "none";
+  for (bool intraNode : {false, true}) {
+    SCOPED_TRACE(intraNode);
+    config.intraNodeExchange = intraNode;
+    const auto srcTaskId = send("cascaded");
+    VELOX_ASSERT_USER_THROW(
+        receive(srcTaskId),
+        "Workers receiving Cascaded exchange data must use cascaded "
+        "compression: cudf.exchange_compression");
+  }
+
+  // Decoded data comes from the output memory resource, here one that has no
+  // memory.
+  config.intraNodeExchange = false;
+  rmm::mr::limiting_resource_adaptor noMemory{
+      rmm::mr::cuda_memory_resource{}, 0};
+  std::vector<std::string> compressing{"cascaded"};
+#if __has_include(<cudf/detail/fused_for.hpp>)
+  compressing.push_back("fused-for-bitpacked");
+#endif
+  for (const auto& mode : compressing) {
+    SCOPED_TRACE(mode);
+    config.exchangeCompression = mode;
+    const auto srcTaskId = send(mode);
+    cudf_velox::output_mr_.emplace(rmm::device_async_resource_ref{noMemory});
+    EXPECT_THROW(receive(srcTaskId), rmm::out_of_memory);
+    cudf_velox::output_mr_ = previousOutputMr;
+  }
 }
 
 // Test that verifies intra-node exchange does not livelock when a producing

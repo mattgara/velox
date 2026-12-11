@@ -15,7 +15,10 @@
  */
 #include "velox/experimental/ucx-exchange/UcxExchange.h"
 #include "velox/common/Casts.h"
+#include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
+
+#include <variant>
 
 using facebook::velox::exec::Operator;
 using facebook::velox::exec::RemoteConnectorSplit;
@@ -45,6 +48,7 @@ UcxExchange::UcxExchange(
           fmt::format("[{}]", planNode->id())),
       preferredOutputBatchBytes_{
           driverCtx->queryConfig().preferredOutputBatchBytes()},
+      compression_{exchangeCompression(driverCtx->queryConfig())},
       processSplits_{driverCtx->driverId == 0},
       pipelineId_{driverCtx->pipelineId},
       driverId_{driverCtx->driverId},
@@ -168,20 +172,33 @@ RowVectorPtr UcxExchange::getOutputFromPackedTable() {
     return nullptr;
   }
 
-  // Get the received table and the CUDA stream that was used to allocate its
-  // memory.
+  // Get the packed columns and stream from the PackedTableWithStream
   PackedTableWithStream& data = *currentData_;
   // The producer's count, not table.num_rows(): a packed table with no columns
   // reports zero rows however many it holds, which is what an exchange
   // fragment with an empty output layout sends.
   const auto numRows = data.numRows;
-  const auto tableView = data.tableView();
+  auto gpuDataSize = data.gpuDataSize();
+  // Restore here rather than on the UCX progress thread, so that an error fails
+  // the query and decoding does not delay transfers. Use the stream that was
+  // allocated in UcxExchangeSource::onMetadata. Both CudfVector constructors
+  // take the restored table without copying its data.
+  auto result = std::visit(
+      [&](auto&& table) {
+        return std::make_shared<cudf_velox::CudfVector>(
+            pool(), outputType_, numRows, std::move(table), data.stream);
+      },
+      restoreExchangePayload(
+          std::move(*data.packedColumns),
+          compression_,
+          data.stream,
+          get_output_mr()));
+  const auto tableView = result->getTableView();
   VELOX_CHECK(
       tableView.num_columns() == 0 || tableView.num_rows() == numRows,
       "Row count from the exchange disagrees with the received table: {} vs. {}",
       numRows,
       tableView.num_rows());
-  auto gpuDataSize = data.gpuDataSize();
 
   if (numRows == 0) {
     // An empty page carries no rows to hand on, and Operator::getOutput() must
@@ -190,17 +207,6 @@ RowVectorPtr UcxExchange::getOutputFromPackedTable() {
     // enqueue empty pages, so this is a defence rather than a live path.
     currentData_.reset();
     return nullptr;
-  }
-
-  // Move the received table into CudfVector and reuse its CUDA stream. Both
-  // constructors transfer ownership without copying the GPU data.
-  std::shared_ptr<cudf_velox::CudfVector> result;
-  if (data.table) {
-    result = std::make_shared<cudf_velox::CudfVector>(
-        pool(), outputType_, numRows, std::move(data.table), data.stream);
-  } else {
-    result = std::make_shared<cudf_velox::CudfVector>(
-        pool(), outputType_, numRows, std::move(data.packedTable), data.stream);
   }
 
   recordInputStats(gpuDataSize, result);

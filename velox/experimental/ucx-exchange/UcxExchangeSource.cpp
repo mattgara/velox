@@ -21,7 +21,6 @@
 #include <folly/Uri.h>
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
-#include "velox/experimental/ucx-exchange/ExchangeCompression.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
 
@@ -71,7 +70,6 @@ UcxExchangeSource::UcxExchangeSource(
     std::string_view host,
     uint16_t port,
     const PartitionKey& partitionKey,
-    ExchangeCompression compression,
     const std::shared_ptr<UcxExchangeQueue> queue)
     : CommElement(communicator),
       host_(host),
@@ -79,7 +77,6 @@ UcxExchangeSource::UcxExchangeSource(
       taskId_(taskId),
       partitionKey_(partitionKey),
       partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
-      compression_(compression),
       queue_(std::move(queue)) {
   setState(ReceiverState::Created);
 }
@@ -88,7 +85,6 @@ UcxExchangeSource::UcxExchangeSource(
 std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
     std::string_view taskId,
     std::string_view url,
-    ExchangeCompression compression,
     const std::shared_ptr<UcxExchangeQueue>& queue) {
   folly::Uri uri(url);
   // Note that there is no distinct schema for the UCXX exchange.
@@ -99,8 +95,8 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
   int port = uri.port() + 3;
   std::shared_ptr<Communicator> communicator = Communicator::getInstance();
   auto key = extractTaskAndDestinationId(uri.path());
-  auto source = std::shared_ptr<UcxExchangeSource>(new UcxExchangeSource(
-      communicator, taskId, host, port, key, compression, queue));
+  auto source = std::shared_ptr<UcxExchangeSource>(
+      new UcxExchangeSource(communicator, taskId, host, port, key, queue));
   // register the exchange source with the communicator. This makes sure that
   // "progress" is called.
   communicator->registerCommElement(source);
@@ -613,12 +609,13 @@ void UcxExchangeSource::onData(ucs_status_t status, std::shared_ptr<void> arg) {
     metrics_.numPackedColumns_.addValue(1);
     metrics_.totalBytes_.addValue(ptr->metadata.dataSizeBytes);
 
-    // Reconstruct the table on the stream used for the receive. Retain the
-    // producer's row count because a table with no columns cannot report it.
-    auto data = restoreExchangePayload(
-        std::move(ptr->metadata.cudfMetadata),
-        std::move(ptr->dataBuf),
-        compression_,
+    // Bundle the received packed columns with the stream that was used for
+    // allocation and the producer's row count, which the packed columns cannot
+    // report for themselves when they have no columns. UcxExchange restores
+    // them on a driver thread, where an error fails the query.
+    auto data = std::make_unique<PackedTableWithStream>(
+        std::make_unique<cudf::packed_columns>(
+            std::move(ptr->metadata.cudfMetadata), std::move(ptr->dataBuf)),
         ptr->stream,
         ptr->metadata.numRows);
 
@@ -776,16 +773,16 @@ void UcxExchangeSource::onIntraNodeData(
   metrics_.numPackedColumns_.addValue(1);
   metrics_.totalBytes_.addValue(data->gpu_data->size());
 
-  // Use a stream from the pool so decompression and later cuDF operations do
-  // not run on the default stream. The producer synchronized before publishing,
-  // so the received data is ready. The inter-node receive path likewise keeps
-  // its receive stream with the table.
-  auto consumerStream = cudf_velox::cudfGlobalStreamPool().get_stream();
-  auto tableWithStream = restoreExchangePayload(
-      std::move(data->metadata),
-      std::move(data->gpu_data),
-      compression_,
-      consumerStream,
+  // Get a stream from the pool so downstream cuDF operations on this data
+  // run on a dedicated stream, not the default stream. The producer already
+  // synchronized before enqueuing, so the GPU data is ready. This matches
+  // the inter-node (UCX) receive path which also allocates a pool stream.
+  auto stream =
+      facebook::velox::cudf_velox::cudfGlobalStreamPool().get_stream();
+  auto tableWithStream = std::make_unique<PackedTableWithStream>(
+      std::make_unique<cudf::packed_columns>(
+          std::move(data->metadata), std::move(data->gpu_data)),
+      stream,
       numRows);
 
   enqueue(std::move(tableWithStream));

@@ -18,6 +18,7 @@
 #include "velox/exec/Operator.h"
 #include "velox/exec/Task.h"
 #include "velox/experimental/cudf/exec/NvtxHelper.h"
+#include "velox/experimental/ucx-exchange/ExchangeCompression.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeClient.h"
 #include "velox/experimental/ucx-exchange/UcxQueues.h"
 
@@ -82,6 +83,9 @@ class UcxExchange : public SourceOperator, public cudf_velox::NvtxHelper {
   std::shared_ptr<UcxExchangeClient> exchangeClient_;
 
   const uint64_t preferredOutputBatchBytes_;
+
+  // Exchange compression mode of the query, which restores received data.
+  const ExchangeCompression compression_;
 
   // True if this operator takes splits from the Task, records split and
   // exchange client stats, and reports the splits finished. When running with

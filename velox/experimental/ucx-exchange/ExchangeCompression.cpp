@@ -18,7 +18,6 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/cudf/CudfConfig.h"
-#include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
@@ -73,16 +72,23 @@ PackedExchangePayload packCascaded(
       sizes.uncompressed_payload_bytes};
 }
 
-std::unique_ptr<PackedTableWithStream> keepPacked(
-    cudf::packed_columns packed,
-    cuda::stream_ref stream,
-    vector_size_t numRows) {
-  auto view = cudf::unpack(packed);
-  return std::make_unique<PackedTableWithStream>(
-      std::make_unique<cudf::packed_table>(
-          cudf::packed_table{view, std::move(packed)}),
-      stream,
-      numRows);
+// Keeps uncompressed packed columns as they are; the table views their buffer.
+std::unique_ptr<cudf::packed_table> keepPacked(cudf::packed_columns packed) {
+  cudf::table_view view;
+  try {
+    view = cudf::experimental::unpack_view(
+        {*packed.metadata,
+         {static_cast<const uint8_t*>(packed.gpu_data->data()),
+          packed.gpu_data->size()}});
+  } catch (const std::invalid_argument&) {
+    // unpack_view() rejects compressed data, which only Cascaded sends here.
+    VELOX_USER_FAIL(
+        "Workers receiving Cascaded exchange data must use cascaded "
+        "compression: {}",
+        cudf_velox::CudfConfig::kUcxExchangeCompression);
+  }
+  return std::make_unique<cudf::packed_table>(
+      cudf::packed_table{view, std::move(packed)});
 }
 
 #if VELOX_UCX_HAS_FUSED_FOR
@@ -180,43 +186,30 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
   VELOX_UNREACHABLE();
 }
 
-std::unique_ptr<PackedTableWithStream> restoreExchangePayload(
-    std::unique_ptr<std::vector<uint8_t>> metadata,
-    std::unique_ptr<rmm::device_buffer> data,
+RestoredTable restoreExchangePayload(
+    cudf::packed_columns packed,
     ExchangeCompression compression,
     cuda::stream_ref stream,
-    vector_size_t numRows) {
-  VELOX_CHECK_NOT_NULL(metadata);
-  VELOX_CHECK_NOT_NULL(data);
+    rmm::device_async_resource_ref mr) {
 #if VELOX_UCX_HAS_FUSED_FOR
-  if (cudf::detail::is_fused_for(*metadata)) {
-    const auto mr = data->memory_resource();
+  if (cudf::detail::is_fused_for(*packed.metadata)) {
     return keepPacked(
         cudf::detail::decode_fused_for(
-            cudf::packed_columns(std::move(metadata), std::move(data)),
-            stream,
-            withTempMr(mr)),
-        stream,
-        numRows);
+            std::move(packed), stream, withTempMr(mr)));
   }
 #endif
-  // Packed metadata does not tell a Cascaded payload whose blocks all stay
-  // uncompressed from an uncompressed payload, so the receiving query's mode
-  // decides. materialize() reads both.
   if (compression == ExchangeCompression::kCascaded) {
-    // Free the received data on `stream`, after materialize() has read it.
-    data->set_stream(stream);
-    auto table = cudf::experimental::materialize(
-        {*metadata, {static_cast<const uint8_t*>(data->data()), data->size()}},
+    // materialize() reads Cascaded and uncompressed data alike. Free the
+    // received data on `stream`, after materialize() has read it.
+    packed.gpu_data->set_stream(stream);
+    return cudf::experimental::materialize(
+        {*packed.metadata,
+         {static_cast<const uint8_t*>(packed.gpu_data->data()),
+          packed.gpu_data->size()}},
         stream,
-        withTempMr(data->memory_resource()));
-    return std::make_unique<PackedTableWithStream>(
-        std::move(table), stream, numRows);
+        withTempMr(mr));
   }
-  return keepPacked(
-      cudf::packed_columns(std::move(metadata), std::move(data)),
-      stream,
-      numRows);
+  return keepPacked(std::move(packed));
 }
 
 } // namespace facebook::velox::ucx_exchange

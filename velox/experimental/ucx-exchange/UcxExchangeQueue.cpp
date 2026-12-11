@@ -17,18 +17,6 @@
 
 namespace facebook::velox::ucx_exchange {
 
-cudf::table_view PackedTableWithStream::tableView() const {
-  VELOX_CHECK(table || packedTable, "Received cuDF table has no storage");
-  return table ? table->view() : packedTable->table;
-}
-
-size_t PackedTableWithStream::gpuDataSize() const {
-  if (packedTable) {
-    return packedTable->data.gpu_data->size();
-  }
-  return table ? table->alloc_size() : 0;
-}
-
 void UcxExchangeQueue::noMoreSources() {
   std::vector<ContinuePromise> promises;
   {

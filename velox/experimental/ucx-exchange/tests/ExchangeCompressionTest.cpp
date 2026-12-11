@@ -15,7 +15,6 @@
  */
 
 #include "velox/experimental/ucx-exchange/ExchangeCompression.h"
-#include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 
@@ -34,6 +33,7 @@
 #include <rmm/cuda_stream.hpp>
 #include <cstring>
 #include <utility>
+#include <variant>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/MemoryPool.h"
@@ -176,16 +176,23 @@ class ExchangeCompressionTest : public testing::Test {
     return packets;
   }
 
-  PackedTableWithStreamPtr restore(Packet& packet) {
+  RestoredTable restore(Packet& packet) {
     auto received = restoreExchangePayload(
-        std::move(packet.data->metadata),
-        std::move(packet.data->gpu_data),
+        std::move(*packet.data),
         packet.compression,
         consumer_,
-        packet.rows);
+        cudf::get_current_device_resource_ref());
     // The restored table must stay valid after the received buffers are gone.
     packet.data.reset();
     return received;
+  }
+
+  static cudf::table_view viewOf(const RestoredTable& table) {
+    if (const auto* packed =
+            std::get_if<std::unique_ptr<cudf::packed_table>>(&table)) {
+      return (*packed)->table;
+    }
+    return std::get<std::unique_ptr<cudf::table>>(table)->view();
   }
 
   // Restores `packets` on a stream other than the producer's and returns
@@ -200,19 +207,15 @@ class ExchangeCompressionTest : public testing::Test {
     int64_t sentBytes = 0;
     for (auto& packet : packets) {
       sentBytes += static_cast<int64_t>(packet.data->gpu_data->size());
-      auto received = restore(packet);
-      EXPECT_EQ(received->packedTable != nullptr, storage == Storage::kPacked);
-      EXPECT_EQ(received->table != nullptr, storage == Storage::kOwning);
-      EXPECT_EQ(received->stream, consumer_);
-      EXPECT_EQ(received->numRows, packet.rows);
-      EXPECT_EQ(received->tableView().num_rows(), packet.rows);
-      // Queue accounting counts the GPU memory that holds the table.
-      EXPECT_GE(received->gpuDataSize(), packet.rows * sizeof(int32_t));
+      const auto received = restore(packet);
+      EXPECT_EQ(
+          std::holds_alternative<std::unique_ptr<cudf::packed_table>>(received),
+          storage == Storage::kPacked);
+      const auto view = viewOf(received);
+      EXPECT_EQ(view.num_rows(), packet.rows);
       uncompressedBytes += static_cast<int64_t>(cudf::packed_size(
-          received->tableView(),
-          consumer_,
-          cudf::get_current_device_resource_ref()));
-      const auto column = readColumn(received->tableView().column(0));
+          view, consumer_, cudf::get_current_device_resource_ref()));
+      const auto column = readColumn(view.column(0));
       values.insert(values.end(), column.begin(), column.end());
     }
     const std::string inputName{
@@ -346,10 +349,10 @@ TEST_F(ExchangeCompressionTest, noneKeepsReceivedBuffer) {
   auto packets = produce(values);
   ASSERT_EQ(packets.size(), 1);
   const auto* buffer = packets[0].data->gpu_data.get();
-  auto received = restore(packets[0]);
-  ASSERT_TRUE(received->packedTable);
-  EXPECT_EQ(received->packedTable->data.gpu_data.get(), buffer);
-  EXPECT_EQ(readColumn(received->tableView().column(0)), values);
+  const auto received = restore(packets[0]);
+  const auto& packed = std::get<std::unique_ptr<cudf::packed_table>>(received);
+  EXPECT_EQ(packed->data.gpu_data.get(), buffer);
+  EXPECT_EQ(readColumn(packed->table.column(0)), values);
   EXPECT_FALSE(lastRuntimeStats_.contains(
       std::string(IterativeVectorSerializer::kCompressedBytes)));
 }
@@ -394,7 +397,10 @@ TEST_F(ExchangeCompressionTest, cascadedRoundTripsDataItCannotShrink) {
     auto packets = produce(values, config);
     ASSERT_EQ(packets.size(), 1);
     packets[0].compression = ExchangeCompression::kNone;
-    EXPECT_THROW(restore(packets[0]), cudf::logic_error);
+    VELOX_ASSERT_USER_THROW(
+        restore(packets[0]),
+        "Workers receiving Cascaded exchange data must use cascaded "
+        "compression: cudf.exchange_compression");
   }
 }
 
@@ -433,9 +439,8 @@ TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRows) {
       vector_size_t rows = 0;
       for (auto& packet : packets) {
         EXPECT_EQ(packet.data->gpu_data->size(), 0);
-        auto received = restore(packet);
-        EXPECT_EQ(received->tableView().num_columns(), 0);
-        rows += received->numRows;
+        EXPECT_EQ(viewOf(restore(packet)).num_columns(), 0);
+        rows += packet.rows;
       }
       EXPECT_EQ(rows, 7);
     }
@@ -455,7 +460,7 @@ TEST_F(ExchangeCompressionTest, unevenSplitSkipsEmptyDestinations) {
       EXPECT_EQ(packets[0].destination, 2);
       EXPECT_EQ(packets[0].rows, 1);
       EXPECT_EQ(
-          readColumn(restore(packets[0])->tableView().column(0)),
+          readColumn(viewOf(restore(packets[0])).column(0)),
           std::vector<int32_t>{7});
     }
     {
@@ -464,7 +469,7 @@ TEST_F(ExchangeCompressionTest, unevenSplitSkipsEmptyDestinations) {
       std::vector<int32_t> restored;
       for (auto& packet : packets) {
         rows.push_back(packet.rows);
-        const auto column = readColumn(restore(packet)->tableView().column(0));
+        const auto column = readColumn(viewOf(restore(packet)).column(0));
         restored.insert(restored.end(), column.begin(), column.end());
       }
       EXPECT_THAT(rows, testing::ElementsAre(21'845, 21'846, 21'846));

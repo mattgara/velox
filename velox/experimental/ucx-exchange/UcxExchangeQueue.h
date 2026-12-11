@@ -16,7 +16,6 @@
 #pragma once
 
 #include <cudf/contiguous_split.hpp>
-#include <cudf/table/table.hpp>
 #include <atomic>
 #include <cinttypes>
 #include <cuda/stream>
@@ -27,16 +26,15 @@
 
 namespace facebook::velox::ucx_exchange {
 
-/// Struct that bundles a received table with the CUDA stream that was used to
-/// allocate its memory. This allows the receiver to reuse the same stream for
-/// subsequent operations on the data. The table stays in its received packed
-/// buffer, or is an owning cudf::table when the payload was decompressed.
+/// Struct that bundles received packed columns with the CUDA stream that was
+/// used to allocate their memory. This allows the receiver to reuse the same
+/// stream for subsequent operations on the data. The columns stay as they were
+/// received, possibly compressed, until UcxExchange restores them.
 struct PackedTableWithStream {
-  std::unique_ptr<cudf::packed_table> packedTable;
-  std::unique_ptr<cudf::table> table;
+  std::unique_ptr<cudf::packed_columns> packedColumns;
   cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
 
-  /// Logical rows in the received table, as reported by the producer.
+  /// Logical rows in 'packedColumns', as reported by the producer.
   /// Authoritative: cudf::table_view::num_rows() derives the count from the
   /// columns and so returns 0 for a table with none, which is what an exchange
   /// fragment with an empty output layout sends. 32-bit because a cuDF table
@@ -45,22 +43,15 @@ struct PackedTableWithStream {
 
   PackedTableWithStream() = default;
   PackedTableWithStream(
-      std::unique_ptr<cudf::packed_table>&& packed,
+      std::unique_ptr<cudf::packed_columns>&& packed,
       cuda::stream_ref s,
       vector_size_t numRows)
-      : packedTable(std::move(packed)), stream(s), numRows(numRows) {}
-  PackedTableWithStream(
-      std::unique_ptr<cudf::table>&& owned,
-      cuda::stream_ref s,
-      vector_size_t numRows)
-      : table(std::move(owned)), stream(s), numRows(numRows) {}
+      : packedColumns(std::move(packed)), stream(s), numRows(numRows) {}
 
-  /// Returns a view of the received table.
-  cudf::table_view tableView() const;
-
-  /// Returns the size of the GPU memory that holds the received table, or 0
-  /// if there is none.
-  size_t gpuDataSize() const;
+  /// Returns the size of the GPU data buffer, or 0 if packedColumns is null.
+  size_t gpuDataSize() const {
+    return packedColumns ? packedColumns->gpu_data->size() : 0;
+  }
 };
 
 using PackedTableWithStreamPtr = std::unique_ptr<PackedTableWithStream>;
