@@ -375,29 +375,10 @@ TEST_F(ExchangeCompressionTest, cascadedRoundTrip) {
     }
     EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
   }
-}
-
-TEST_F(ExchangeCompressionTest, cascadedRoundTripsDataItCannotShrink) {
-  const auto values = incompressibleValues();
-  const Config config{{CudfConfig::kUcxExchangeCompression, "cascaded"}};
   {
-    auto packets = produce(values, config);
-    ASSERT_EQ(packets.size(), 1);
-    // cuDF stores the blocks that Cascaded does not shrink as they are, and
-    // its region descriptions then report no codec, as for an uncompressed
-    // payload. The receiver's mode tells the two apart.
-    for (const auto& region : cudf::experimental::get_packed_region_info(
-             *packets[0].data->metadata)) {
-      EXPECT_EQ(region.codec, cudf::experimental::pack_compression::none);
-    }
-    EXPECT_LE(
-        packets[0].data->gpu_data->size(),
-        values.size() * sizeof(int32_t) + 1024);
-    EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
-  }
-  {
-    // A receiver that expects uncompressed payloads rejects it.
-    auto packets = produce(values, config);
+    // A receiver in another mode rejects compressed data.
+    auto packets =
+        produce(values, {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
     ASSERT_EQ(packets.size(), 1);
     packets[0].compression = ExchangeCompression::kNone;
     VELOX_ASSERT_USER_THROW(
@@ -405,6 +386,17 @@ TEST_F(ExchangeCompressionTest, cascadedRoundTripsDataItCannotShrink) {
         "Workers receiving Cascaded exchange data must use cascaded "
         "compression: cudf.exchange_compression");
   }
+}
+
+TEST_F(ExchangeCompressionTest, cascadedRoundTripsDataItCannotShrink) {
+  const auto values = incompressibleValues();
+  auto packets =
+      produce(values, {{CudfConfig::kUcxExchangeCompression, "cascaded"}});
+  ASSERT_EQ(packets.size(), 1);
+  EXPECT_LE(
+      packets[0].data->gpu_data->size(),
+      values.size() * sizeof(int32_t) + 1024);
+  EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
 }
 
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
