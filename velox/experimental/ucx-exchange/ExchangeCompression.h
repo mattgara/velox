@@ -69,7 +69,8 @@ PackedExchangePayload packExchangePayload(
     rmm::device_async_resource_ref mr);
 
 /// Splits `input` at `splits` and packs each part as packExchangePayload()
-/// does, in order.
+/// does, in order. Cascaded leaves a part without rows, which is not sent,
+/// without a payload.
 std::vector<PackedExchangePayload> splitExchangePayloads(
     cudf::table_view input,
     std::span<const cudf::size_type> splits,

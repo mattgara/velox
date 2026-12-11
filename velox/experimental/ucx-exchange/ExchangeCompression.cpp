@@ -178,7 +178,9 @@ std::vector<PackedExchangePayload> splitExchangePayloads(
       // cudf::split() returns one view of a table without rows.
       parts.resize(splits.size() + 1, input);
       for (const auto& part : parts) {
-        payloads.push_back(packCascaded(part, stream, mr));
+        payloads.push_back(
+            part.num_rows() == 0 ? PackedExchangePayload{}
+                                 : packCascaded(part, stream, mr));
       }
       return payloads;
     }
