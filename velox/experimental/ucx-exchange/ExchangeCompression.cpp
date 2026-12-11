@@ -18,6 +18,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
@@ -59,6 +60,12 @@ PackedExchangePayload packCascaded(
       stream,
       tempMrs());
   const auto sizes = plan.sizes();
+  // The exchange sends at most kMaxMetaBufSize bytes of metadata with a table,
+  // and Cascaded describes every region and block there. Send a table whose
+  // description would take more than half of that uncompressed.
+  if (sizes.metadata_bytes > kMaxMetaBufSize / 2) {
+    return uncompressedPayload(cudf::pack(input, stream, withTempMr(mr)));
+  }
   auto data =
       std::make_unique<rmm::device_buffer>(sizes.payload_bytes, stream, mr);
   auto result = cudf::experimental::pack_into(
