@@ -127,8 +127,8 @@ struct CudfConfig {
   /// disable accumulation.
   int64_t partitionedOutputBatchRows{10'000};
 
-  /// Compression mode used by UCX exchange output unless a query overrides it
-  /// with kUcxExchangeCompression.
+  /// Compression mode for UCX exchange unless a query overrides it with
+  /// kUcxExchangeCompression. Every worker of a query must use the same mode.
   std::string exchangeCompression{"none"};
 
   /// Memory resource for cuDF.
