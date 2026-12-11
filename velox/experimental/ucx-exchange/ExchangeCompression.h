@@ -40,8 +40,8 @@ enum class ExchangeCompression {
   /// nvCOMP Cascaded through cuDF's prepared pack, which leaves the parts that
   /// do not compress well uncompressed.
   kCascaded,
-  /// cuDF's fused frame-of-reference (FOR) encoding, which encodes while it
-  /// packs or splits.
+  /// cuDF's fused frame-of-reference (FOR) encoding, which bitpacks each tile's
+  /// values as offsets from its minimum while it packs or splits.
   kFusedFor,
 };
 

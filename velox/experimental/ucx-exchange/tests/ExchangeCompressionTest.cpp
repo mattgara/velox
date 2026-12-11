@@ -289,7 +289,7 @@ class ExchangeCompressionTest : public testing::Test {
   static std::vector<const char*> modes() {
     std::vector<const char*> result{"none", "cascaded"};
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
-    result.push_back("fused-for-bitpacked");
+    result.push_back("fused-for");
 #endif
     return result;
   }
@@ -314,20 +314,20 @@ TEST_F(ExchangeCompressionTest, parsesModes) {
       parseExchangeCompression("cascaded"), ExchangeCompression::kCascaded);
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   EXPECT_EQ(
-      parseExchangeCompression("fused-for-bitpacked"),
-      ExchangeCompression::kFusedFor);
+      parseExchangeCompression("fused-for"), ExchangeCompression::kFusedFor);
 #else
   VELOX_ASSERT_USER_THROW(
-      parseExchangeCompression("fused-for-bitpacked"),
+      parseExchangeCompression("fused-for"),
       "Fused FOR exchange compression is not available in this build");
 #endif
 
   CudfConfig::getInstance().exchangeCompression = "cascaded";
-  for (const auto* value : {"", "true", "fused-for", "cascaded,none"}) {
+  for (const auto* value :
+       {"", "true", "fused-for-bitpacked", "cascaded,none"}) {
     SCOPED_TRACE(value);
     const std::string error{fmt::format(
         "Unsupported cuDF exchange compression, expected none, "
-        "cascaded or fused-for-bitpacked: {}",
+        "cascaded or fused-for: {}",
         value)};
     VELOX_ASSERT_USER_THROW(parseExchangeCompression(value), error);
     VELOX_ASSERT_USER_THROW(
@@ -414,7 +414,7 @@ TEST_F(ExchangeCompressionTest, fusedForRoundTrip) {
     SCOPED_TRACE(partitions);
     auto packets = produce(
         values,
-        {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}},
+        {{CudfConfig::kUcxExchangeCompression, "fused-for"}},
         partitions);
     ASSERT_EQ(packets.size(), partitions);
     for (const auto& packet : packets) {
@@ -511,9 +511,7 @@ TEST_F(ExchangeCompressionTest, queryOverridesProcessDefault) {
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   {
     auto packets = produce(
-        values,
-        {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}},
-        2);
+        values, {{CudfConfig::kUcxExchangeCompression, "fused-for"}}, 2);
     EXPECT_EQ(restoreAll(packets, Storage::kPacked), values);
   }
 #endif
@@ -532,8 +530,8 @@ TEST_F(ExchangeCompressionTest, rejectsCorruptPayloads) {
   }
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
   {
-    auto packets = produce(
-        values, {{CudfConfig::kUcxExchangeCompression, "fused-for-bitpacked"}});
+    auto packets =
+        produce(values, {{CudfConfig::kUcxExchangeCompression, "fused-for"}});
     ASSERT_EQ(packets.size(), 1);
     // The segment descriptors no longer fit in the received data.
     packets[0].data->gpu_data->resize(0, stream_);

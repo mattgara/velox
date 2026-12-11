@@ -998,7 +998,7 @@ TEST_F(UcxExchangeFocusedTest, restoreErrorFailsQuery) {
       rmm::mr::cuda_memory_resource{}, 0};
   std::vector<std::string> compressing{"cascaded"};
 #if __has_include(<cudf/fused_for.hpp>)
-  compressing.push_back("fused-for-bitpacked");
+  compressing.push_back("fused-for");
 #endif
   for (const auto& mode : compressing) {
     SCOPED_TRACE(mode);

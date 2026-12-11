@@ -111,13 +111,13 @@ ExchangeCompression parseExchangeCompression(std::string_view value) {
   if (value == "cascaded") {
     return ExchangeCompression::kCascaded;
   }
-  if (value == "fused-for-bitpacked") {
+  if (value == "fused-for") {
     VELOX_USER_CHECK(VELOX_UCX_HAS_FUSED_FOR, kFusedForUnavailable);
     return ExchangeCompression::kFusedFor;
   }
   VELOX_USER_FAIL(
       "Unsupported cuDF exchange compression, expected none, cascaded or "
-      "fused-for-bitpacked: {}",
+      "fused-for: {}",
       value);
 }
 
