@@ -912,6 +912,56 @@ TEST_F(UcxExchangeFocusedTest, sharedClientSurvivesOneExchangeClose) {
   queueManager()->removeTask(srcTaskId);
 }
 
+// Each exchange compression mode delivers every row with its values through
+// the communicator, on the remote and the intra-node receive paths.
+TEST_F(UcxExchangeFocusedTest, compressedExchangeRoundTrip) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousCompression = config.exchangeCompression;
+  const auto previousIntraNode = config.intraNodeExchange;
+  SCOPE_EXIT {
+    config.exchangeCompression = previousCompression;
+    config.intraNodeExchange = previousIntraNode;
+  };
+  constexpr int kChunks = 3;
+  constexpr int kRowsPerChunk = 20'000;
+  std::vector<std::string> modes{"none", "cascaded"};
+#if __has_include(<cudf/fused_for.hpp>)
+  modes.push_back("fused-for");
+#endif
+  for (const auto& mode : modes) {
+    SCOPED_TRACE(mode);
+    config.exchangeCompression = mode;
+    for (bool intraNode : {false, true}) {
+      SCOPED_TRACE(intraNode);
+      config.intraNodeExchange = intraNode;
+      const auto taskPrefix = getUniqueTaskPrefix();
+      const auto srcTaskId = taskPrefix + "roundTripSource";
+      auto generator = std::make_shared<UcxTestData>();
+      generator->initialize(kRowsPerChunk);
+      const auto rowType = generator->getRowType();
+      auto srcTask = createPartitionedOutputTask(srcTaskId, pool_, rowType, 1);
+      queueManager()->initializeTask(
+          srcTask, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+      auto source = std::make_shared<SourceDriverMock>(
+          srcTask, 1, kChunks, kRowsPerChunk, generator);
+      core::PlanNodeId exchangeNodeId;
+      auto sinkTask = createExchangeTask(
+          taskPrefix + "roundTripSink", rowType, 0, exchangeNodeId);
+      auto sink = std::make_shared<SinkDriverMock>(sinkTask, 1, generator);
+      std::vector<exec::Split> splits;
+      splits.emplace_back(remoteSplit(srcTaskId, 0));
+      sink->addSplits(splits);
+      source->run();
+      sink->run();
+      source->joinThreads();
+      sink->joinThreads();
+      EXPECT_EQ(sink->numRows(), kChunks * kRowsPerChunk);
+      EXPECT_TRUE(sink->dataIsValid());
+      queueManager()->removeTask(srcTaskId);
+    }
+  }
+}
+
 // UcxExchange restores received data on its driver thread, so data it cannot
 // restore fails the query instead of the worker process.
 TEST_F(UcxExchangeFocusedTest, restoreErrorFailsQuery) {

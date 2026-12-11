@@ -40,8 +40,10 @@
 #include "velox/exec/Driver.h"
 #include "velox/exec/RoundRobinPartitionFunction.h"
 #include "velox/experimental/cudf/CudfConfig.h"
+#include "velox/experimental/cudf/exec/VeloxCudfInterop.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/vector/VectorStream.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace facebook::velox::ucx_exchange {
 namespace {
@@ -131,14 +133,27 @@ class ExchangeCompressionTest : public testing::Test {
       const Config& config = {},
       int partitions = 1,
       bool emptyLayout = false) {
-    const auto type = emptyLayout ? ROW({}, {}) : ROW("c0", INTEGER());
-    auto output = start(config, partitions, type);
-    const auto rows = static_cast<vector_size_t>(values.size());
     std::vector<std::unique_ptr<cudf::column>> columns;
     if (!emptyLayout) {
       columns.push_back(makeColumn(values, stream_));
     }
-    auto table = std::make_unique<cudf::table>(std::move(columns));
+    return produceTable(
+        emptyLayout ? ROW({}, {}) : ROW("c0", INTEGER()),
+        static_cast<vector_size_t>(values.size()),
+        std::make_unique<cudf::table>(std::move(columns)),
+        config,
+        partitions);
+  }
+
+  // Runs `table`, `rows` rows of `type`, through an exchange output operator
+  // with `config` and returns the packets it enqueued, by destination.
+  std::vector<Packet> produceTable(
+      const RowTypePtr& type,
+      vector_size_t rows,
+      std::unique_ptr<cudf::table> table,
+      const Config& config,
+      int partitions) {
+    auto output = start(config, partitions, type);
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream_.value()));
     auto input = std::make_shared<cudf_velox::CudfVector>(
         output->pool(), type, rows, std::move(table), stream_);
@@ -286,6 +301,105 @@ class ExchangeCompressionTest : public testing::Test {
     return values;
   }
 
+  // Every type the cuDF interop maps, with nulls in each column, and a column
+  // whose values frame of reference narrows.
+  RowVectorPtr allTypes(vector_size_t size) {
+    test::VectorMaker maker(pool_.get());
+    auto nullEvery = [](int n) {
+      return [n](vector_size_t row) { return row % n == 0; };
+    };
+    std::vector<std::optional<std::string>> strings(size);
+    for (vector_size_t row = 0; row < size; ++row) {
+      if (row % 29 != 0) {
+        strings[row] = row % 5 == 0
+            ? std::string("a string longer than the inline limit ") +
+                std::to_string(row)
+            : std::to_string(row % 97);
+      }
+    }
+    auto structColumn = maker.rowVector(
+        {"x", "y"},
+        {maker.flatVector<int64_t>(
+             size, [](auto row) { return row * 3; }, nullEvery(31)),
+         maker.flatVectorNullable<std::string>(strings)});
+    for (vector_size_t row = 0; row < size; row += 37) {
+      structColumn->setNull(row, true);
+    }
+    return maker.rowVector(
+        {"b",
+         "i8",
+         "i16",
+         "i32",
+         "i64",
+         "f32",
+         "f64",
+         "s",
+         "ts",
+         "d",
+         "dec64",
+         "dec128",
+         "arr",
+         "st",
+         "narrow"},
+        {maker.flatVector<bool>(
+             size, [](auto row) { return row % 3 == 0; }, nullEvery(7)),
+         maker.flatVector<int8_t>(
+             size,
+             [](auto row) { return static_cast<int8_t>(row % 50 - 20); },
+             nullEvery(11)),
+         maker.flatVector<int16_t>(
+             size,
+             [](auto row) { return static_cast<int16_t>(row % 1000); },
+             nullEvery(13)),
+         maker.flatVector<int32_t>(
+             size,
+             [](auto row) { return static_cast<int32_t>(row * 7919); },
+             nullEvery(5)),
+         maker.flatVector<int64_t>(
+             size,
+             [](auto row) { return 1'000'000'000'000LL + row % 4096; },
+             nullEvery(17)),
+         maker.flatVector<float>(
+             size, [](auto row) { return row * 0.5f; }, nullEvery(19)),
+         maker.flatVector<double>(
+             size, [](auto row) { return row * 0.25; }, nullEvery(23)),
+         maker.flatVectorNullable<std::string>(strings),
+         maker.flatVector<Timestamp>(
+             size,
+             [](auto row) {
+               return Timestamp(1'700'000'000 + row, (row % 1000) * 1000);
+             },
+             nullEvery(41)),
+         maker.flatVector<int32_t>(
+             size,
+             [](auto row) { return 19'000 + row % 400; },
+             nullEvery(43),
+             DATE()),
+         maker.flatVector<int64_t>(
+             size,
+             [](auto row) { return static_cast<int64_t>(row) * 101 - 5000; },
+             nullEvery(47),
+             DECIMAL(10, 2)),
+         maker.flatVector<int128_t>(
+             size,
+             [](auto row) {
+               return HugeInt::build(row % 3, static_cast<uint64_t>(row) * 7);
+             },
+             nullEvery(53),
+             DECIMAL(30, 5)),
+         maker.arrayVector<int32_t>(
+             size,
+             [](auto row) { return row % 4; },
+             [](auto index) { return static_cast<int32_t>(index % 100); },
+             nullEvery(9),
+             [](auto index) { return index % 13 == 0; }),
+         structColumn,
+         maker.flatVector<int32_t>(
+             size,
+             [](auto row) { return static_cast<int32_t>(row % 32) - 10; },
+             nullEvery(59))});
+  }
+
   static std::vector<const char*> modes() {
     std::vector<const char*> result{"none", "cascaded"};
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
@@ -419,6 +533,43 @@ TEST_F(ExchangeCompressionTest, fusedForRoundTrip) {
   }
 }
 #endif
+
+TEST_F(ExchangeCompressionTest, allTypesRoundTrip) {
+  // Every type, with nulls, through the operator and the receive path, packed
+  // for one destination and split at rows that are not multiples of 32.
+  constexpr vector_size_t kRows = 20'000;
+  const auto input = allTypes(kRows);
+  const auto type = asRowType(input->type());
+  const auto mr = cudf::get_current_device_resource_ref();
+  for (const auto* mode : modes()) {
+    SCOPED_TRACE(mode);
+    for (int partitions : {1, 3}) {
+      SCOPED_TRACE(partitions);
+      auto packets = produceTable(
+          type,
+          kRows,
+          cudf_velox::with_arrow::toCudfTable(input, pool_.get(), stream_, mr),
+          {{CudfConfig::kUcxExchangeCompression, mode}},
+          partitions);
+      ASSERT_EQ(packets.size(), partitions);
+      vector_size_t base = 0;
+      for (auto& packet : packets) {
+        const auto actual = cudf_velox::with_arrow::toVeloxColumn(
+            viewOf(restore(packet)), pool_.get(), type, "", consumer_, mr);
+        consumer_.synchronize();
+        ASSERT_EQ(actual->size(), packet.rows);
+        for (vector_size_t row = 0; row < actual->size(); ++row) {
+          ASSERT_TRUE(input->equalValueAt(actual.get(), base + row, row))
+              << "row " << base + row << ": expected "
+              << input->toString(base + row) << ", got "
+              << actual->toString(row);
+        }
+        base += actual->size();
+      }
+      EXPECT_EQ(base, kRows);
+    }
+  }
+}
 
 TEST_F(ExchangeCompressionTest, emptyLayoutKeepsProducerRows) {
   for (const auto* mode : modes()) {
