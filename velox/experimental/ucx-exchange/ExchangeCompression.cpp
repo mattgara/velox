@@ -139,8 +139,7 @@ PackedExchangePayload packExchangePayload(
     ExchangeCompression compression,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr) {
-  // A table without columns has no data to compress, and fused FOR needs a
-  // column.
+  // A table without columns has no data to compress.
   switch (input.num_columns() == 0 ? ExchangeCompression::kNone : compression) {
     case ExchangeCompression::kNone:
       return uncompressedPayload(cudf::pack(input, stream, withTempMr(mr)));
