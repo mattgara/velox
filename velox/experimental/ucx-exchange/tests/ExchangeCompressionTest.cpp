@@ -15,6 +15,7 @@
  */
 
 #include "velox/experimental/ucx-exchange/ExchangeCompression.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxPartitionedOutput.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 
@@ -511,6 +512,31 @@ TEST_F(ExchangeCompressionTest, cascadedRoundTripsDataItCannotShrink) {
       packets[0].data->gpu_data->size(),
       values.size() * sizeof(int32_t) + 1024);
   EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
+}
+
+TEST_F(ExchangeCompressionTest, cascadedSendsVeryWideTablesUncompressed) {
+  // Cascaded describes every region of a table in its metadata, so for a table
+  // this wide the metadata would not fit in the exchange's metadata message,
+  // though the uncompressed metadata takes less than half of it. Each column
+  // is large enough for Cascaded to compress. Such a table is sent
+  // uncompressed, which a Cascaded receiver reads.
+  constexpr int kColumns = 12'000;
+  const std::vector<int32_t> values(1'024, 7);
+  std::vector<std::string> names;
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  for (int i = 0; i < kColumns; ++i) {
+    names.push_back(fmt::format("c{}", i));
+    columns.push_back(makeColumn(values, stream_));
+  }
+  auto packets = produceTable(
+      ROW(std::move(names), INTEGER()),
+      static_cast<vector_size_t>(values.size()),
+      std::make_unique<cudf::table>(std::move(columns)),
+      {{CudfConfig::kUcxExchangeCompression, "cascaded"}},
+      1);
+  ASSERT_EQ(packets.size(), 1);
+  EXPECT_LE(packets[0].data->metadata->size(), kMaxMetaBufSize / 2);
+  EXPECT_EQ(viewOf(restore(packets[0])).num_columns(), kColumns);
 }
 
 #if VELOX_UCX_TEST_HAS_FUSED_FOR
