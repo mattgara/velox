@@ -369,6 +369,9 @@ TEST_F(ExchangeCompressionTest, cascadedRoundTrip) {
     for (const auto& packet : packets) {
       EXPECT_LT(
           packet.data->gpu_data->size(), packet.rows * sizeof(int32_t) / 2);
+      // The queued payload holds no more memory than its compressed bytes.
+      EXPECT_EQ(
+          packet.data->gpu_data->capacity(), packet.data->gpu_data->size());
     }
     EXPECT_EQ(restoreAll(packets, Storage::kOwning), values);
   }

@@ -63,8 +63,10 @@ PackedExchangePayload packCascaded(
       std::make_unique<rmm::device_buffer>(sizes.payload_bytes, stream, mr);
   auto result = cudf::experimental::pack_into(
       plan, {static_cast<uint8_t*>(data->data()), data->size()}, tempMrs());
-  // The planned size is an upper bound for compressed output.
+  // The planned size is an upper bound for compressed output. The exchange
+  // queues the payload until it is sent, so release the unused capacity.
   data->resize(result.payload_bytes, stream);
+  data->shrink_to_fit(stream);
   return {
       std::make_unique<cudf::packed_columns>(
           std::make_unique<std::vector<uint8_t>>(std::move(result.metadata)),
