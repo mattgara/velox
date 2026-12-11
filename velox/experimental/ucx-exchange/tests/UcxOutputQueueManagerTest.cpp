@@ -324,6 +324,27 @@ TEST_F(UcxOutputQueueManagerTest, implementsOutputBufferManager) {
   EXPECT_EQ(mgr->stats(taskId), std::nullopt);
 }
 
+// A fused FOR payload keeps the allocation sized for its unencoded bytes, so
+// the queue limit counts the allocation while the stats count the bytes sent.
+TEST_F(UcxOutputQueueManagerTest, countsHeldMemory) {
+  const std::string taskId = "countsHeldMemory";
+  initializeTask(taskId, 1 /*numDestinations*/, 1 /*numDrivers*/);
+  auto data = makePackedColumns(10);
+  const int64_t size = data->gpu_data->size();
+  data->gpu_data->reserve(
+      4 * size, cuda::stream_ref{cudaStream_t{cudaStreamDefault}});
+  queueManager_->enqueue(taskId, 0, std::move(data), 10);
+
+  auto stats = queueManager_->stats(taskId);
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats->bufferedBytes, 4 * size);
+  EXPECT_EQ(stats->totalBytesSent, size);
+
+  fetch(taskId, 0);
+  EXPECT_EQ(queueManager_->stats(taskId)->bufferedBytes, 0);
+  queueManager_->removeTask(taskId);
+}
+
 // The output half of the kUcx registration: the entry the manager is published
 // under, and that a second registration replaces rather than rejects.
 TEST_F(UcxOutputQueueManagerTest, registersUcxOutputTransport) {

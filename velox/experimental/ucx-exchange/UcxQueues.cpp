@@ -22,7 +22,7 @@ namespace facebook::velox::ucx_exchange {
 void UcxDestinationQueue::Stats::recordEnqueue(
     const cudf::packed_columns* data) {
   if (data != nullptr) {
-    bytesQueued += data->gpu_data->size();
+    bytesQueued += data->gpu_data->capacity();
     packedColumnsQueued++;
   }
 }
@@ -30,7 +30,7 @@ void UcxDestinationQueue::Stats::recordEnqueue(
 void UcxDestinationQueue::Stats::recordDequeue(
     const cudf::packed_columns* data) {
   if (data != nullptr) {
-    const int64_t size = data->gpu_data->size();
+    const int64_t size = data->gpu_data->capacity();
 
     bytesQueued -= size;
     VELOX_DCHECK_GE(bytesQueued, 0, "bytesQueued must be non-negative");
@@ -215,6 +215,8 @@ void UcxOutputQueue::enqueue(
   {
     std::lock_guard<std::mutex> l(mutex_);
     auto numBytes = data->gpu_data->size();
+    // The queue limit counts the memory a payload holds, not what it sends.
+    int64_t heldBytes = data->gpu_data->capacity();
     auto sharedData = std::shared_ptr<cudf::packed_columns>(std::move(data));
 
     bool success = false;
@@ -232,7 +234,7 @@ void UcxOutputQueue::enqueue(
         }
       }
       updateTotalQueuedBytesMsLocked();
-      queuedBytes_ += numBytes * numActive;
+      queuedBytes_ += heldBytes * numActive;
       queuedPackedColumns_ += numActive;
       totalBytesSent_ += numBytes;
       totalRowsSent_ += numRows;
@@ -243,7 +245,7 @@ void UcxOutputQueue::enqueue(
       success = enqueuePartitionedOutputLocked(
           destination, std::move(sharedData), numRows, dataAvailableCallbacks);
       if (success) {
-        updateStatsWithEnqueuedLocked(numBytes, numRows);
+        updateStatsWithEnqueuedLocked(heldBytes, numBytes, numRows);
       }
     }
   }
@@ -320,7 +322,7 @@ void UcxOutputQueue::getData(int destination, UcxDataAvailableCallback notify) {
                                 vector_size_t numRows,
                                 std::vector<int64_t> remainingBytes) {
         std::vector<ContinuePromise> promises;
-        int64_t bytes = data ? data->gpu_data->size() : -1L;
+        int64_t bytes = data ? data->gpu_data->capacity() : -1L;
         notify(std::move(data), numRows, std::move(remainingBytes));
         if (bytes >= 0L) {
           auto self = weakSelf.lock();
@@ -340,7 +342,8 @@ void UcxOutputQueue::getData(int destination, UcxDataAvailableCallback notify) {
       if (data.data) {
         // This implies data.immediate and no notify upcall will be done.
         // Need to update the stats here.
-        updateStatsWithFreedLocked(data.data->gpu_data->size(), 1L, promises);
+        updateStatsWithFreedLocked(
+            data.data->gpu_data->capacity(), 1L, promises);
       }
     } else {
       data = UcxDestinationQueue::Data{nullptr, 0, {}, true};
@@ -499,7 +502,7 @@ void UcxOutputQueue::addDestinationQueuesLocked(
       for (const auto& [data, numRows] : dataToBroadcast_) {
         queue->enqueueBack(data, numRows);
         // Each destination's dequeue must free the bytes counted by backfill.
-        queuedBytes_ += data->gpu_data->size();
+        queuedBytes_ += data->gpu_data->capacity();
         ++queuedPackedColumns_;
       }
       if (atEnd_) {
@@ -704,11 +707,12 @@ exec::OutputBuffer::Stats UcxOutputQueue::stats() {
 }
 
 void UcxOutputQueue::updateStatsWithEnqueuedLocked(
+    int64_t heldBytes,
     int64_t bytes,
     int64_t rows) {
   updateTotalQueuedBytesMsLocked();
 
-  queuedBytes_ += bytes;
+  queuedBytes_ += heldBytes;
   queuedPackedColumns_++;
 
   totalBytesSent_ += bytes;

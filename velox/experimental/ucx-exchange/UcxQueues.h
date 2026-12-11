@@ -280,7 +280,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   static constexpr int32_t kContinuePct = 90;
 
   // Methods that update the statistics.
-  void updateStatsWithEnqueuedLocked(int64_t bytes, int64_t rows);
+  void
+  updateStatsWithEnqueuedLocked(int64_t heldBytes, int64_t bytes, int64_t rows);
 
   // updates the counters and returns promises if the queuedBytes_ counter falls
   // below the continueSize_ low water mark. These promises then need to be
