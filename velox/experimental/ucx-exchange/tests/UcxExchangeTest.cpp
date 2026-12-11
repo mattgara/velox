@@ -1044,8 +1044,8 @@ TEST_F(UcxExchangeFocusedTest, restoreErrorFailsQuery) {
   // Decoded data comes from the output memory resource, here one that has no
   // memory.
   config.intraNodeExchange = false;
-  rmm::mr::limiting_resource_adaptor noMemory{
-      rmm::mr::cuda_memory_resource{}, 0};
+  rmm::mr::cuda_memory_resource cudaMemory;
+  rmm::mr::limiting_resource_adaptor noMemory{cudaMemory, 0};
   std::vector<std::string> compressing{"cascaded"};
 #if __has_include(<cudf/fused_for.hpp>)
   compressing.push_back("fused-for");
