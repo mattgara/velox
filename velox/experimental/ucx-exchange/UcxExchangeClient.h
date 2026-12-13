@@ -75,7 +75,9 @@ class UcxExchangeClient : public exec::ExchangeClient {
   ///
   /// If no data is available returns a nullptr and sets 'atEnd' to true if no
   /// more data is expected. If data is still expected, sets 'atEnd' to false
-  /// and sets 'future' to a Future that will complete when data arrives.
+  /// and sets 'future' to a Future that will complete when data arrives. A null
+  /// 'future' does not wait: no wakeup is registered for 'consumerId', so none
+  /// is spent on a consumer that is not waiting.
   PackedTableWithStreamPtr
   next(int consumerId, bool* atEnd, ContinueFuture* future);
 

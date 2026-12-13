@@ -120,7 +120,7 @@ void UcxExchange::getSplits(ContinueFuture* future) {
 
 BlockingReason UcxExchange::isBlocked(ContinueFuture* future) {
   VELOX_NVTX_OPERATOR_FUNC_RANGE();
-  if (currentData_ || atEnd_) {
+  if (currentData_ || next_ || atEnd_) {
     return BlockingReason::kNotBlocked;
   }
 
@@ -164,35 +164,58 @@ BlockingReason UcxExchange::isBlocked(ContinueFuture* future) {
 }
 
 bool UcxExchange::isFinished() {
-  return atEnd_ && !currentData_;
+  return atEnd_ && !currentData_ && !next_;
+}
+
+UcxExchange::RestoredData UcxExchange::restore(PackedTableWithStreamPtr data) {
+  const auto receivedBytes = data->gpuDataSize();
+  return RestoredData{
+      restoreExchangePayload(
+          std::move(*data->packedColumns),
+          compression_,
+          data->stream,
+          get_output_mr()),
+      data->stream,
+      data->numRows,
+      receivedBytes};
 }
 
 RowVectorPtr UcxExchange::getOutputFromPackedTable() {
-  if (!currentData_) {
+  if (!next_ && !currentData_) {
     return nullptr;
   }
 
-  // Get the packed columns and stream from the PackedTableWithStream
-  PackedTableWithStream& data = *currentData_;
+  // Restore here rather than on the UCX progress thread, so that an error fails
+  // the query and decoding does not delay transfers. A table that the previous
+  // call took ahead is already restored.
+  RestoredData data =
+      next_ ? std::move(*next_) : restore(std::move(currentData_));
+  next_.reset();
+  currentData_.reset();
+
+  // Take the next queued table, if one has arrived, and start restoring it on
+  // its own stream before handing this one on. Do not wait for one. An end of
+  // stream is left for isBlocked() to see again, which reports the splits
+  // finished.
+  if (!atEnd_) {
+    bool atEnd{false};
+    if (auto nextData = exchangeClient_->next(driverId_, &atEnd, nullptr)) {
+      next_ = restore(std::move(nextData));
+    }
+  }
+
   // The producer's count, not table.num_rows(): a packed table with no columns
   // reports zero rows however many it holds, which is what an exchange
   // fragment with an empty output layout sends.
   const auto numRows = data.numRows;
-  auto gpuDataSize = data.gpuDataSize();
-  // Restore here rather than on the UCX progress thread, so that an error fails
-  // the query and decoding does not delay transfers. Use the stream that was
-  // allocated in UcxExchangeSource::onMetadata. Both CudfVector constructors
-  // take the restored table without copying its data.
+  // Both CudfVector constructors take the restored table without copying its
+  // data.
   auto result = std::visit(
       [&](auto&& table) {
         return std::make_shared<cudf_velox::CudfVector>(
             pool(), outputType_, numRows, std::move(table), data.stream);
       },
-      restoreExchangePayload(
-          std::move(*data.packedColumns),
-          compression_,
-          data.stream,
-          get_output_mr()));
+      std::move(data.table));
   const auto tableView = result->getTableView();
   VELOX_CHECK(
       tableView.num_columns() == 0 || tableView.num_rows() == numRows,
@@ -205,14 +228,10 @@ RowVectorPtr UcxExchange::getOutputFromPackedTable() {
     // never return an empty vector. Drop it and let the next isBlocked() fetch
     // the following page or reach the end of the stream. Producers do not
     // enqueue empty pages, so this is a defence rather than a live path.
-    currentData_.reset();
     return nullptr;
   }
 
-  recordInputStats(gpuDataSize, result);
-  // free the memory owned by PackedTableWithStream and set it to nullptr;
-  currentData_.reset();
-
+  recordInputStats(data.receivedBytes, result);
   return result;
 }
 
@@ -237,6 +256,7 @@ void UcxExchange::close() {
   closed_ = true;
   SourceOperator::close();
   currentData_.reset();
+  next_.reset();
   if (exchangeClient_) {
     recordExchangeClientStats();
   }

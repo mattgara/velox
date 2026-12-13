@@ -191,6 +191,35 @@ TEST(UcxExchangeQueueTest, sizeTracksQueuedTables) {
   EXPECT_TRUE(queue.empty());
 }
 
+// A consumer that only checks for a table, with no future, registers no wakeup.
+// The queue wakes waiting consumers only for the tables that the running ones
+// will not take, so a wakeup registered by a consumer that is not waiting would
+// count it as waiting and wake it instead of, or as well as, one that is.
+TEST(UcxExchangeQueueTest, dequeueWithoutFutureRegistersNoWakeup) {
+  UcxExchangeQueue queue{/*numberOfConsumers=*/2};
+  std::vector<ContinuePromise> promises;
+  ContinueFuture waiting = ContinueFuture::makeEmpty();
+  {
+    std::lock_guard<std::mutex> l(queue.mutex());
+    queue.addSourceLocked();
+    bool atEnd{false};
+    ContinuePromise stalePromise = ContinuePromise::makeEmpty();
+    EXPECT_EQ(queue.dequeueLocked(0, &atEnd, &waiting, &stalePromise), nullptr);
+    EXPECT_FALSE(atEnd);
+    EXPECT_EQ(queue.dequeueLocked(1, &atEnd, nullptr, nullptr), nullptr);
+    EXPECT_FALSE(atEnd);
+
+    // Consumer 1 is running and takes the first table, so only the second one
+    // wakes consumer 0.
+    queue.enqueueLocked(std::make_unique<PackedTableWithStream>(), promises);
+    EXPECT_TRUE(promises.empty());
+    queue.enqueueLocked(std::make_unique<PackedTableWithStream>(), promises);
+  }
+  ASSERT_EQ(promises.size(), 1);
+  promises[0].setValue();
+  EXPECT_TRUE(waiting.isReady());
+}
+
 TEST(UcxExchangeQueueTest, closeResetsSize) {
   UcxExchangeQueue queue{/*numberOfConsumers=*/1};
   std::vector<ContinuePromise> promises;

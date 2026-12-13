@@ -102,7 +102,8 @@ class UcxExchangeQueue {
   /// data arrives. If no more data is expected, sets 'atEnd' to true. Returns
   /// one PackedTableWithStream if data is available.
   /// It's possible that the same consumer is already waiting for data. In this
-  /// case, a stalePromise is returned which needs to be cleaned up.
+  /// case, a stalePromise is returned which needs to be cleaned up. A null
+  /// 'future' does not wait and registers no promise.
   PackedTableWithStreamPtr dequeueLocked(
       int consumerId,
       bool* atEnd,

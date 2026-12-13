@@ -120,7 +120,6 @@ PackedTableWithStreamPtr UcxExchangeQueue::dequeueLocked(
     bool* atEnd,
     ContinueFuture* future,
     ContinuePromise* stalePromise) {
-  VELOX_CHECK_NOT_NULL(future);
   if (!error_.empty()) {
     *atEnd = true;
     VELOX_FAIL(error_);
@@ -133,7 +132,7 @@ PackedTableWithStreamPtr UcxExchangeQueue::dequeueLocked(
   if (queue_.empty()) {
     if (atEnd_) {
       *atEnd = true;
-    } else {
+    } else if (future != nullptr) {
       VLOG(2) << "[EX-QUEUE] consumer=" << consumerId
               << " blocked (empty queue, waiting for data)"
               << " numSources=" << numSources_
