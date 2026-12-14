@@ -117,7 +117,11 @@ class ExchangeCompressionTest : public testing::Test {
             ? std::make_shared<exec::RoundRobinPartitionFunctionSpec>()
             : nullptr);
     manager_->initializeTask(
-        task_, core::PartitionedOutputNode::Kind::kPartitioned, partitions, 1);
+        task_,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        partitions,
+        1,
+        /*transportOptions=*/"");
     tasks_.emplace_back(taskId_, partitions);
     driver_ = std::make_shared<exec::DriverCtx>(
         task_, 0, 0, exec::kUngroupedGroupId, 0);
